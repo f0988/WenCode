@@ -1298,34 +1298,34 @@ impl IdeApp {
     /// 欢迎页布局（无活动标签时）。
     pub fn welcome_layout(&self) -> WelcomeLayout {
         let area = self.layout.editor;
-        let col_w = 400.0_f32.min((area.w - 48.0).max(240.0));
+        let col_w = 440.0_f32.min((area.w - 64.0).max(240.0));
         let col_x = area.x + (area.w - col_w) / 2.0;
-        let mut y = area.y + (area.h * 0.08).max(16.0);
-        let title = Rect::new(col_x, y, col_w, 64.0);
-        let subtitle = Rect::new(col_x + 72.0, y + 45.0, (col_w - 72.0).max(60.0), 20.0);
-        y += 64.0 + 22.0;
-        let start_header = Rect::new(col_x, y, col_w, 24.0);
-        y += 30.0;
+        let mut y = area.y + (area.h * 0.07).max(16.0);
+        let title = Rect::new(col_x, y, col_w, 30.0);
+        let subtitle = Rect::new(col_x, y + 34.0, col_w, 18.0);
+        y += 34.0 + 18.0 + 22.0;
+        let start_header = Rect::new(col_x, y, col_w, 22.0);
+        y += 28.0;
         let btn_w = 320.0_f32.min(col_w);
         let mut buttons = Vec::new();
         for action in [WelcomeAction::NewFile, WelcomeAction::OpenFile, WelcomeAction::OpenFolder] {
-            buttons.push((Rect::new(col_x, y, btn_w, 34.0), action));
-            y += 44.0;
+            buttons.push((Rect::new(col_x, y, btn_w, 24.0), action));
+            y += 26.0;
         }
-        y += 12.0;
+        y += 14.0;
         let mut recent_header = None;
         let mut recents = Vec::new();
         if !self.recent_files.is_empty() {
-            recent_header = Some(Rect::new(col_x, y, col_w, 24.0));
-            y += 28.0;
+            recent_header = Some(Rect::new(col_x, y, col_w, 22.0));
+            y += 26.0;
             for i in 0..self.recent_files.len().min(8) {
-                recents.push((Rect::new(col_x, y, col_w, 24.0), i));
-                y += 26.0;
+                recents.push((Rect::new(col_x, y, col_w, 22.0), i));
+                y += 24.0;
             }
             y += 12.0;
         }
-        let shortcuts_header = Rect::new(col_x, y, col_w, 24.0);
-        y += 28.0;
+        let shortcuts_header = Rect::new(col_x, y, col_w, 22.0);
+        y += 26.0;
         let mut shortcuts = Vec::new();
         for (label, keys) in [
             ("显示所有命令", "Ctrl+Shift+P"),

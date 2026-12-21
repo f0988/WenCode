@@ -1,4 +1,4 @@
-//! VS Code Dark+ 风格的主题色板、尺寸常量与文件图标映射。
+//! VS Code Dark Modern 风格的主题色板、尺寸常量与文件图标映射。
 //!
 //! 颜色统一使用 `0xAARRGGBB` 打包的 [`Color`]，渲染层（egui）负责转换为自己的颜色类型。
 
@@ -34,50 +34,50 @@ pub fn channels(color: Color) -> (f32, f32, f32, f32) {
 // ------------------------------------------------------------------ 界面颜色
 
 /// 标题栏 / 菜单栏背景。
-pub const TITLE_BAR_BG: Color = rgb(0x3C, 0x3C, 0x3C);
+pub const TITLE_BAR_BG: Color = rgb(0x18, 0x18, 0x18);
 /// 标题栏文字。
 pub const TITLE_BAR_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 标题栏悬停背景（半透明白）。
-pub const TITLE_BAR_HOVER: Color = rgba(0xFF, 0xFF, 0xFF, 0x1F);
+pub const TITLE_BAR_HOVER: Color = rgba(0xFF, 0xFF, 0xFF, 0x14);
 /// 标题栏按下 / 打开菜单背景。
-pub const TITLE_BAR_ACTIVE: Color = rgba(0xFF, 0xFF, 0xFF, 0x33);
+pub const TITLE_BAR_ACTIVE: Color = rgba(0xFF, 0xFF, 0xFF, 0x1F);
 /// 关闭按钮悬停背景。
-pub const CLOSE_HOVER_BG: Color = rgb(0xE8, 0x11, 0x23);
+pub const CLOSE_HOVER_BG: Color = rgb(0xC4, 0x2B, 0x1C);
 /// 关闭按钮悬停前景。
 pub const CLOSE_HOVER_FG: Color = rgb(0xFF, 0xFF, 0xFF);
 
 /// 下拉菜单背景。
-pub const MENU_BG: Color = rgb(0x25, 0x25, 0x26);
+pub const MENU_BG: Color = rgb(0x1F, 0x1F, 0x1F);
 /// 下拉菜单边框。
 pub const MENU_BORDER: Color = rgb(0x45, 0x45, 0x45);
 /// 菜单项悬停背景。
-pub const MENU_SELECTION: Color = rgb(0x09, 0x47, 0x71);
+pub const MENU_SELECTION: Color = rgb(0x00, 0x78, 0xD4);
 /// 菜单文字。
 pub const MENU_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 菜单快捷键文字。
-pub const MENU_SHORTCUT_FG: Color = rgb(0xA0, 0xA0, 0xA0);
+pub const MENU_SHORTCUT_FG: Color = rgb(0x9D, 0x9D, 0x9D);
 /// 菜单分隔线。
-pub const MENU_SEPARATOR: Color = rgb(0x45, 0x45, 0x45);
+pub const MENU_SEPARATOR: Color = rgb(0x3C, 0x3C, 0x3C);
 
 /// 活动栏背景。
-pub const ACTIVITY_BAR_BG: Color = rgb(0x33, 0x33, 0x33);
+pub const ACTIVITY_BAR_BG: Color = rgb(0x18, 0x18, 0x18);
 /// 活动栏未激活图标。
-pub const ACTIVITY_BAR_FG: Color = rgb(0x85, 0x85, 0x85);
+pub const ACTIVITY_BAR_FG: Color = rgb(0x9D, 0x9D, 0x9D);
 /// 活动栏激活 / 悬停图标。
-pub const ACTIVITY_BAR_ACTIVE: Color = rgb(0xFF, 0xFF, 0xFF);
+pub const ACTIVITY_BAR_ACTIVE: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 活动栏激活指示条。
-pub const ACTIVITY_BAR_INDICATOR: Color = rgb(0xFF, 0xFF, 0xFF);
+pub const ACTIVITY_BAR_INDICATOR: Color = rgb(0x00, 0x78, 0xD4);
 /// 活动栏徽标背景。
-pub const BADGE_BG: Color = rgb(0x00, 0x7A, 0xCC);
+pub const BADGE_BG: Color = rgb(0x00, 0x78, 0xD4);
 
 /// 侧边栏背景。
-pub const SIDEBAR_BG: Color = rgb(0x25, 0x25, 0x26);
+pub const SIDEBAR_BG: Color = rgb(0x18, 0x18, 0x18);
 /// 侧边栏文字。
 pub const SIDEBAR_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 侧边栏标题与分区标题文字。
-pub const SIDEBAR_HEADER_FG: Color = rgb(0xBB, 0xBB, 0xBB);
+pub const SIDEBAR_HEADER_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 侧边栏右侧边界线。
-pub const SIDEBAR_BORDER: Color = rgb(0x1E, 0x1E, 0x1E);
+pub const SIDEBAR_BORDER: Color = rgb(0x2B, 0x2B, 0x2B);
 /// 分区标题悬停背景。
 pub const SECTION_HOVER: Color = rgba(0xFF, 0xFF, 0xFF, 0x0F);
 /// 列表行悬停背景。
@@ -91,14 +91,14 @@ pub const SCROLLBAR: Color = rgba(0x79, 0x79, 0x79, 0x66);
 /// 滚动条悬停 / 拖拽。
 pub const SCROLLBAR_HOVER: Color = rgba(0xBF, 0xBF, 0xBF, 0x99);
 /// 弱化文字。
-pub const TEXT_MUTED: Color = rgb(0x85, 0x85, 0x85);
+pub const TEXT_MUTED: Color = rgb(0x9D, 0x9D, 0x9D);
 /// 更弱的提示文字。
-pub const TEXT_DIM: Color = rgb(0x6A, 0x6A, 0x6A);
+pub const TEXT_DIM: Color = rgb(0x85, 0x85, 0x85);
 
 /// 编辑器背景。
-pub const EDITOR_BG: Color = rgb(0x1E, 0x1E, 0x1E);
+pub const EDITOR_BG: Color = rgb(0x1F, 0x1F, 0x1F);
 /// 编辑器默认文字。
-pub const EDITOR_FG: Color = rgb(0xD4, 0xD4, 0xD4);
+pub const EDITOR_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 当前行高亮。
 pub const EDITOR_LINE_HIGHLIGHT: Color = rgb(0x2A, 0x2D, 0x2E);
 /// 选区背景。
@@ -106,9 +106,9 @@ pub const EDITOR_SELECTION: Color = rgb(0x26, 0x4F, 0x78);
 /// 非活动选区背景。
 pub const EDITOR_SELECTION_INACTIVE: Color = rgb(0x3A, 0x3D, 0x41);
 /// 行号文字。
-pub const LINE_NUMBER_FG: Color = rgb(0x85, 0x85, 0x85);
+pub const LINE_NUMBER_FG: Color = rgb(0x6E, 0x76, 0x81);
 /// 当前行行号文字。
-pub const LINE_NUMBER_ACTIVE: Color = rgb(0xC6, 0xC6, 0xC6);
+pub const LINE_NUMBER_ACTIVE: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 缩进参考线。
 pub const INDENT_GUIDE: Color = rgb(0x40, 0x40, 0x40);
 /// 光标颜色。
@@ -119,104 +119,104 @@ pub const FIND_MATCH: Color = rgba(0xEA, 0x5C, 0x00, 0x55);
 pub const BRACKET_MATCH: Color = rgba(0x88, 0x88, 0x88, 0x55);
 
 /// 标签栏背景。
-pub const TAB_BAR_BG: Color = rgb(0x25, 0x25, 0x26);
+pub const TAB_BAR_BG: Color = rgb(0x18, 0x18, 0x18);
 /// 活动标签背景。
-pub const TAB_ACTIVE_BG: Color = rgb(0x1E, 0x1E, 0x1E);
+pub const TAB_ACTIVE_BG: Color = rgb(0x1F, 0x1F, 0x1F);
 /// 非活动标签背景。
-pub const TAB_INACTIVE_BG: Color = rgb(0x2D, 0x2D, 0x2D);
+pub const TAB_INACTIVE_BG: Color = rgb(0x18, 0x18, 0x18);
 /// 非活动标签悬停背景。
-pub const TAB_HOVER_BG: Color = rgb(0x32, 0x32, 0x33);
+pub const TAB_HOVER_BG: Color = rgb(0x25, 0x25, 0x26);
 /// 活动标签文字。
 pub const TAB_ACTIVE_FG: Color = rgb(0xFF, 0xFF, 0xFF);
 /// 非活动标签文字。
-pub const TAB_INACTIVE_FG: Color = rgba(0xFF, 0xFF, 0xFF, 0xB3);
+pub const TAB_INACTIVE_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 活动标签顶部边框。
 pub const TAB_ACTIVE_BORDER_TOP: Color = rgb(0x00, 0x78, 0xD4);
 /// 标签分隔线。
-pub const TAB_BORDER: Color = rgb(0x25, 0x25, 0x26);
+pub const TAB_BORDER: Color = rgb(0x2B, 0x2B, 0x2B);
 
 /// 面包屑文字。
-pub const BREADCRUMB_FG: Color = rgb(0xA9, 0xA9, 0xA9);
+pub const BREADCRUMB_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 面包屑悬停文字。
-pub const BREADCRUMB_HOVER: Color = rgb(0xE0, 0xE0, 0xE0);
+pub const BREADCRUMB_HOVER: Color = rgb(0xFF, 0xFF, 0xFF);
 /// 面包屑分隔符。
 pub const BREADCRUMB_SEPARATOR: Color = rgb(0x6E, 0x6E, 0x6E);
 
 /// 状态栏背景。
-pub const STATUS_BAR_BG: Color = rgb(0x00, 0x7A, 0xCC);
+pub const STATUS_BAR_BG: Color = rgb(0x18, 0x18, 0x18);
 /// 状态栏文字。
-pub const STATUS_BAR_FG: Color = rgb(0xFF, 0xFF, 0xFF);
+pub const STATUS_BAR_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 状态栏悬停背景。
-pub const STATUS_BAR_HOVER: Color = rgba(0xFF, 0xFF, 0xFF, 0x33);
+pub const STATUS_BAR_HOVER: Color = rgba(0xFF, 0xFF, 0xFF, 0x1A);
 /// 状态栏错误 / 警告徽标背景。
 pub const STATUS_BAR_BADGE_BG: Color = rgba(0x00, 0x00, 0x00, 0x33);
 
 /// 底部面板背景。
-pub const PANEL_BG: Color = rgb(0x1E, 0x1E, 0x1E);
+pub const PANEL_BG: Color = rgb(0x18, 0x18, 0x18);
 /// 面板顶部边框。
 pub const PANEL_BORDER: Color = rgb(0x2B, 0x2B, 0x2B);
 /// 面板标签文字。
-pub const PANEL_TAB_FG: Color = rgb(0x96, 0x96, 0x96);
+pub const PANEL_TAB_FG: Color = rgb(0x9D, 0x9D, 0x9D);
 /// 面板活动标签文字。
-pub const PANEL_TAB_ACTIVE_FG: Color = rgb(0xE7, 0xE7, 0xE7);
+pub const PANEL_TAB_ACTIVE_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 面板活动标签下划线。
-pub const PANEL_TAB_ACTIVE_BORDER: Color = rgb(0xE7, 0xE7, 0xE7);
+pub const PANEL_TAB_ACTIVE_BORDER: Color = rgb(0x00, 0x78, 0xD4);
 /// 面板文字。
 pub const PANEL_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 
 /// 输入框背景。
-pub const INPUT_BG: Color = rgb(0x3C, 0x3C, 0x3C);
+pub const INPUT_BG: Color = rgb(0x31, 0x31, 0x31);
 /// 输入框文字。
 pub const INPUT_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 输入框占位文字。
-pub const INPUT_PLACEHOLDER: Color = rgb(0x85, 0x85, 0x85);
+pub const INPUT_PLACEHOLDER: Color = rgb(0x98, 0x98, 0x98);
 /// 输入框边框。
 pub const INPUT_BORDER: Color = rgb(0x3C, 0x3C, 0x3C);
 /// 输入框聚焦边框。
-pub const INPUT_FOCUS_BORDER: Color = rgb(0x00, 0x7F, 0xD4);
+pub const INPUT_FOCUS_BORDER: Color = rgb(0x00, 0x78, 0xD4);
 
 /// 主按钮背景。
-pub const BUTTON_BG: Color = rgb(0x0E, 0x63, 0x9C);
+pub const BUTTON_BG: Color = rgb(0x00, 0x78, 0xD4);
 /// 主按钮悬停背景。
-pub const BUTTON_HOVER: Color = rgb(0x11, 0x77, 0xBB);
+pub const BUTTON_HOVER: Color = rgb(0x02, 0x6E, 0xC1);
 /// 主按钮文字。
 pub const BUTTON_FG: Color = rgb(0xFF, 0xFF, 0xFF);
 /// 次按钮背景。
-pub const BUTTON_SECONDARY_BG: Color = rgb(0x3A, 0x3D, 0x41);
+pub const BUTTON_SECONDARY_BG: Color = rgb(0x31, 0x31, 0x31);
 /// 次按钮悬停背景。
-pub const BUTTON_SECONDARY_HOVER: Color = rgb(0x4A, 0x4D, 0x51);
+pub const BUTTON_SECONDARY_HOVER: Color = rgb(0x3C, 0x3C, 0x3C);
 
 /// 命令面板背景。
-pub const PALETTE_BG: Color = rgb(0x25, 0x25, 0x26);
+pub const PALETTE_BG: Color = rgb(0x1F, 0x1F, 0x1F);
 /// 命令面板边框。
 pub const PALETTE_BORDER: Color = rgb(0x45, 0x45, 0x45);
 /// 命令面板输入框背景。
-pub const PALETTE_INPUT_BG: Color = rgb(0x3C, 0x3C, 0x3C);
+pub const PALETTE_INPUT_BG: Color = rgb(0x1F, 0x1F, 0x1F);
 /// 命令面板选中项背景。
 pub const PALETTE_SELECTION: Color = rgb(0x04, 0x39, 0x5E);
 /// 命令面板选中项边框。
-pub const PALETTE_SELECTION_BORDER: Color = rgb(0x00, 0x7F, 0xD4);
+pub const PALETTE_SELECTION_BORDER: Color = rgb(0x00, 0x78, 0xD4);
 /// 命令面板列表文字。
 pub const PALETTE_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 命令面板次要文字。
-pub const PALETTE_DETAIL_FG: Color = rgb(0x8A, 0x8A, 0x8A);
+pub const PALETTE_DETAIL_FG: Color = rgb(0x9D, 0x9D, 0x9D);
 /// 浮层阴影。
 pub const OVERLAY_SHADOW: Color = rgba(0x00, 0x00, 0x00, 0x66);
 /// 对话框遮罩。
-pub const MODAL_SCRIM: Color = rgba(0x00, 0x00, 0x00, 0x55);
+pub const MODAL_SCRIM: Color = rgba(0x00, 0x00, 0x00, 0x66);
 /// 通用分隔线。
 pub const SEPARATOR: Color = rgb(0x3C, 0x3C, 0x3C);
 /// 通用聚焦边框。
-pub const FOCUS_BORDER: Color = rgb(0x00, 0x7F, 0xD4);
+pub const FOCUS_BORDER: Color = rgb(0x00, 0x78, 0xD4);
 /// 强调色（链接 / 品牌蓝）。
-pub const ACCENT: Color = rgb(0x37, 0x94, 0xFF);
+pub const ACCENT: Color = rgb(0x4D, 0xAA, 0xFC);
 
 /// 通知条背景。
-pub const TOAST_BG: Color = rgb(0x25, 0x25, 0x26);
+pub const TOAST_BG: Color = rgb(0x1F, 0x1F, 0x1F);
 /// 通知条边框。
 pub const TOAST_BORDER: Color = rgb(0x45, 0x45, 0x45);
 /// 通知条错误强调色。
-pub const TOAST_ERROR: Color = rgb(0xBE, 0x11, 0x00);
+pub const TOAST_ERROR: Color = rgb(0xF1, 0x4C, 0x4C);
 /// 通知条文字。
 pub const TOAST_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 搜索匹配高亮背景。
@@ -224,15 +224,34 @@ pub const SEARCH_MATCH_BG: Color = rgb(0x61, 0x32, 0x14);
 /// 搜索匹配高亮文字。
 pub const SEARCH_MATCH_FG: Color = rgb(0xF8, 0xF8, 0xF8);
 /// 搜索计数徽标背景。
-pub const COUNT_BADGE_BG: Color = rgb(0x4D, 0x4D, 0x4D);
+pub const COUNT_BADGE_BG: Color = rgb(0x61, 0x61, 0x61);
 /// 搜索计数徽标文字。
-pub const COUNT_BADGE_FG: Color = rgb(0xC5, 0xC5, 0xC5);
+pub const COUNT_BADGE_FG: Color = rgb(0xF8, 0xF8, 0xF8);
 /// 终端提示符颜色。
 pub const TERMINAL_PROMPT: Color = rgb(0x56, 0x9C, 0xD6);
 /// 终端输出文字。
 pub const TERMINAL_FG: Color = rgb(0xCC, 0xCC, 0xCC);
 /// 滚动条轨道（透明）。
 pub const TRANSPARENT: Color = rgba(0x00, 0x00, 0x00, 0x00);
+
+// ------------------------------------------------------------------ 新增的界面语义色
+
+/// 小组件（扩展图标底座、快捷键背景等）的暗色表面。
+pub const WIDGET_BG: Color = rgb(0x20, 0x20, 0x20);
+/// 小组件描边色。
+pub const WIDGET_BORDER: Color = rgb(0x3C, 0x3C, 0x3C);
+/// 标签之间的分隔线。
+pub const TAB_SEPARATOR: Color = rgb(0x2B, 0x2B, 0x2B);
+/// 快捷键胶囊背景。
+pub const KEYCHIP_BG: Color = rgb(0x2D, 0x2D, 0x30);
+/// 快捷键胶囊边框。
+pub const KEYCHIP_BORDER: Color = rgb(0x4D, 0x4D, 0x4D);
+/// 当前查找匹配高亮背景。
+pub const FIND_MATCH_CURRENT_BG: Color = rgba(0xEA, 0x5C, 0x00, 0x9C);
+/// 当前查找匹配描边。
+pub const FIND_MATCH_CURRENT_BORDER: Color = rgb(0xFF, 0x9E, 0x64);
+/// 扩展条目的图标底座。
+pub const ICON_TILE_BG: Color = rgb(0x2D, 0x2D, 0x30);
 
 // ------------------------------------------------------------------ 字体与尺寸
 

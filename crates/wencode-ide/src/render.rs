@@ -1,4 +1,4 @@
-//! 界面绘制：把 [`IdeApp`] 的公开状态按 VS Code Dark+ 风格逐区域画出来。
+//! 界面绘制：把 [`IdeApp`] 的公开状态按 VS Code Dark Modern 风格逐区域画出来。
 //!
 //! 所有坐标都来自 `wencode-ide-core` 的布局函数（与命中测试共用同一套几何），
 //! 因此“画在哪里”和“点在哪里”严格一致。
@@ -71,9 +71,12 @@ fn hovered(app: &IdeApp, target: &Hit) -> bool {
     app.hover.as_ref() == Some(target)
 }
 
-/// 多层半透明圆角矩形模拟柔和阴影。
+/// 多层半透明圆角矩形模拟柔和阴影（低透明度、逐层展开，避免生硬的色带）。
 fn soft_shadow(p: &Painter, rect: Rect, radius: u8) {
-    for (expand, dy, alpha) in [(12.0_f32, 10.0_f32, 0x10_u8), (7.0, 6.0, 0x18), (3.0, 2.0, 0x24)] {
+    for i in 0..10 {
+        let t = i as f32 / 9.0;
+        let expand = 14.0 * (1.0 - t) + 1.0;
+        let dy = 2.0 + expand * 0.35;
         let r = Rect::new(
             rect.x - expand,
             rect.y - expand + dy,
@@ -82,8 +85,8 @@ fn soft_shadow(p: &Painter, rect: Rect, radius: u8) {
         );
         p.rect_filled(
             er(r),
-            CornerRadius::same(radius.saturating_add(expand as u8)),
-            col(rgba(0x00, 0x00, 0x00, alpha)),
+            CornerRadius::same((radius as f32 + expand).min(255.0) as u8),
+            col(rgba(0x00, 0x00, 0x00, 0x07)),
         );
     }
 }
@@ -127,46 +130,16 @@ pub fn draw(painter: &Painter, app: &IdeApp, maximized: bool) {
     painter.rect_stroke(
         er(Rect::new(0.5, 0.5, app.width - 1.0, app.height - 1.0)),
         0.0,
-        Stroke::new(1.0_f32, col(rgb(0x1E, 0x1E, 0x1E))),
+        Stroke::new(1.0_f32, col(WIDGET_BORDER)),
         StrokeKind::Inside,
     );
 }
 
 // ------------------------------------------------------------------ 标题栏
 
-fn window_title(app: &IdeApp) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(tab) = app.active_tab() {
-        let prefix = if tab.doc.modified && !tab.doc.read_only {
-            "● "
-        } else {
-            ""
-        };
-        parts.push(format!("{prefix}{}", tab.doc.title));
-    }
-    if let Some(ws) = &app.workspace {
-        if ws.name != "WenCode" {
-            parts.push(ws.name.clone());
-        }
-    }
-    parts.push("WenCode".to_string());
-    parts.join(" - ")
-}
-
 fn draw_title_bar(painter: &Painter, app: &IdeApp, maximized: bool) {
     let tb = app.layout.title_bar;
     fill(painter, tb, TITLE_BAR_BG);
-
-    // 品牌标识：蓝色圆角方块 + 白色 W
-    let logo = Rect::from_center(tb.x + 20.0, tb.y + tb.h / 2.0, 22.0, 22.0);
-    fill_r(painter, logo, 6, rgb(0x0E, 0x63, 0x9C));
-    painter.text(
-        pos(logo.x + logo.w / 2.0, logo.y + logo.h / 2.0 - 0.5),
-        Align2::CENTER_CENTER,
-        "W",
-        font_bold(14.0),
-        col(rgb(0xFF, 0xFF, 0xFF)),
-    );
 
     // 菜单标题
     let menus = menus();
@@ -175,7 +148,7 @@ fn draw_title_bar(painter: &Painter, app: &IdeApp, maximized: bool) {
     for (i, r) in rects.iter().enumerate() {
         let is_open = app.menu_open == Some(i);
         let is_hover = hovered(app, &Hit::MenuBarItem(i));
-        let item_rect = Rect::new(r.x + 1.0, r.y + 4.0, r.w - 2.0, r.h - 8.0);
+        let item_rect = Rect::new(r.x, r.y + 4.0, r.w, r.h - 8.0);
         if is_open {
             fill_r(painter, item_rect, 4, TITLE_BAR_ACTIVE);
         } else if is_hover {
@@ -185,29 +158,12 @@ fn draw_title_bar(painter: &Painter, app: &IdeApp, maximized: bool) {
             pos(r.x + r.w / 2.0, r.y + r.h / 2.0),
             Align2::CENTER_CENTER,
             titles[i],
-            font_ui(12.0),
+            font_ui(13.0),
             col(TITLE_BAR_FG),
         );
     }
 
-    // 居中标题
     let (sb, pb, min, max, close) = title_bar_controls(tb);
-    let menus_end = rects.last().map(|r| r.right()).unwrap_or(tb.x + 40.0) + 8.0;
-    let title_left = menus_end;
-    let title_right = sb.x - 8.0;
-    if title_right - title_left > 60.0 {
-        let clip = painter.with_clip_rect(ERect::from_min_max(
-            pos(title_left, tb.y),
-            pos(title_right, tb.bottom()),
-        ));
-        clip.text(
-            pos((title_left + title_right) / 2.0, tb.y + tb.h / 2.0),
-            Align2::CENTER_CENTER,
-            window_title(app),
-            font_ui(12.0),
-            col(TITLE_BAR_FG),
-        );
-    }
 
     // 布局切换按钮
     for (rect, action, icon) in [
@@ -227,18 +183,10 @@ fn draw_title_bar(painter: &Painter, app: &IdeApp, maximized: bool) {
     }
 
     // 窗口控制按钮
-    for (rect, control, icon) in [
-        (min, WindowControl::Minimize, IconKind::Minimize),
-        (
-            max,
-            WindowControl::Maximize,
-            if maximized {
-                IconKind::Restore
-            } else {
-                IconKind::Maximize
-            },
-        ),
-        (close, WindowControl::Close, IconKind::Close),
+    for (rect, control) in [
+        (min, WindowControl::Minimize),
+        (max, WindowControl::Maximize),
+        (close, WindowControl::Close),
     ] {
         let is_hover = hovered(app, &Hit::WindowControl(control));
         let is_close = control == WindowControl::Close;
@@ -254,7 +202,40 @@ fn draw_title_bar(painter: &Painter, app: &IdeApp, maximized: bool) {
         } else {
             TITLE_BAR_FG
         };
-        icons::draw(painter, icon, icon_rect(rect, 16.0), col(fg), col(TITLE_BAR_BG));
+        draw_window_control(painter, rect, control, maximized, fg);
+    }
+}
+
+/// 以细线矢量绘制窗口控制按钮（与 Windows 11 / VS Code 的轻量风格一致）。
+fn draw_window_control(
+    painter: &Painter,
+    rect: Rect,
+    control: WindowControl,
+    maximized: bool,
+    fg: u32,
+) {
+    let c = Pos2::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    let stroke = Stroke::new(1.0_f32, col(fg));
+    match control {
+        WindowControl::Minimize => {
+            painter.line_segment([pos(c.x - 5.0, c.y), pos(c.x + 5.0, c.y)], stroke);
+        }
+        WindowControl::Maximize => {
+            if maximized {
+                // 还原：叠放的两个小方框
+                let back = ERect::from_min_size(pos(c.x - 5.0, c.y - 5.0), egui::vec2(8.0, 8.0));
+                let front = ERect::from_min_size(pos(c.x - 2.0, c.y - 2.0), egui::vec2(8.0, 8.0));
+                painter.rect_stroke(back, 0.0, stroke, StrokeKind::Inside);
+                painter.rect_stroke(front, 0.0, stroke, StrokeKind::Inside);
+            } else {
+                let r = ERect::from_center_size(c, egui::vec2(10.0, 10.0));
+                painter.rect_stroke(r, 0.0, stroke, StrokeKind::Inside);
+            }
+        }
+        WindowControl::Close => {
+            painter.line_segment([pos(c.x - 5.0, c.y - 5.0), pos(c.x + 5.0, c.y + 5.0)], stroke);
+            painter.line_segment([pos(c.x + 5.0, c.y - 5.0), pos(c.x - 5.0, c.y + 5.0)], stroke);
+        }
     }
 }
 
@@ -279,17 +260,8 @@ fn draw_activity_bar(painter: &Painter, app: &IdeApp) {
         let active = app.sidebar_visible && app.sidebar_view == *view;
         let is_hover = hovered(app, &Hit::ActivityBarItem(*view));
         if active {
-            // 左侧圆角指示条
-            fill_r(
-                painter,
-                Rect::new(ab.x + 0.0, r.y + 13.0, 2.0, r.h - 26.0),
-                1,
-                ACTIVITY_BAR_INDICATOR,
-            );
-        }
-        if is_hover && !active {
-            let tile = Rect::from_center(r.x + r.w / 2.0, r.y + r.h / 2.0, 36.0, 36.0);
-            fill_r(painter, tile, 8, rgba(0xFF, 0xFF, 0xFF, 0x0D));
+            // 左侧通高指示条（与 VS Code 一致，无圆角）
+            fill(painter, Rect::new(ab.x, r.y, 2.0, r.h), ACTIVITY_BAR_INDICATOR);
         }
         let color = if active || is_hover {
             ACTIVITY_BAR_ACTIVE
@@ -312,10 +284,6 @@ fn draw_activity_bar(painter: &Painter, app: &IdeApp) {
         (settings, Hit::ActivityBarSettings, IconKind::Settings),
     ] {
         let is_hover = hovered(app, &hit);
-        if is_hover {
-            let tile = Rect::from_center(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, 36.0, 36.0);
-            fill_r(painter, tile, 8, rgba(0xFF, 0xFF, 0xFF, 0x0D));
-        }
         let color = if is_hover {
             ACTIVITY_BAR_ACTIVE
         } else {
@@ -324,7 +292,7 @@ fn draw_activity_bar(painter: &Painter, app: &IdeApp) {
         icons::draw(
             painter,
             icon,
-            icon_rect(rect, 22.0),
+            icon_rect(rect, 24.0),
             col(color),
             col(ACTIVITY_BAR_BG),
         );
@@ -341,7 +309,7 @@ fn draw_sidebar(painter: &Painter, app: &IdeApp, sidebar: Rect) {
         pos(header.x + 20.0, header.y + header.h / 2.0),
         Align2::LEFT_CENTER,
         app.sidebar_view.title(),
-        font_ui(11.0),
+        font_bold(11.0),
         col(SIDEBAR_HEADER_FG),
     );
     let more = Rect::new(header.right() - 28.0, header.y + 6.0, 22.0, 22.0);
@@ -374,7 +342,7 @@ fn draw_sidebar(painter: &Painter, app: &IdeApp, sidebar: Rect) {
 
 fn draw_section_header(painter: &Painter, rect: Rect, title: &str, expanded: bool, is_hover: bool) {
     if is_hover {
-        fill_r(painter, rect.inset(2.0, 1.0), 4, SECTION_HOVER);
+        fill(painter, rect, SECTION_HOVER);
     }
     icons::draw(
         painter,
@@ -383,12 +351,12 @@ fn draw_section_header(painter: &Painter, rect: Rect, title: &str, expanded: boo
         } else {
             IconKind::ChevronRight
         },
-        Rect::new(rect.x + 5.0, rect.y + 5.0, 12.0, 12.0),
+        Rect::new(rect.x + 4.0, rect.y + (rect.h - 16.0) / 2.0, 16.0, 16.0),
         col(SIDEBAR_HEADER_FG),
         col(SIDEBAR_BG),
     );
     painter.text(
-        pos(rect.x + 21.0, rect.y + rect.h / 2.0),
+        pos(rect.x + 24.0, rect.y + rect.h / 2.0),
         Align2::LEFT_CENTER,
         title,
         font_bold(11.0),
@@ -396,24 +364,68 @@ fn draw_section_header(painter: &Painter, rect: Rect, title: &str, expanded: boo
     );
 }
 
-fn draw_file_icon(painter: &Painter, path: Option<&std::path::Path>, rect: Rect, fallback: u32) {
-    if let Some(icon) = path.and_then(file_icon) {
-        painter.text(
-            pos(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0 + 0.5),
-            Align2::CENTER_CENTER,
-            icon.label,
-            font_bold(9.0),
-            col(icon.color),
-        );
-    } else {
-        icons::draw(
-            painter,
-            IconKind::File,
-            rect.shrink(1.0),
-            col(fallback),
-            col(SIDEBAR_BG),
-        );
+/// 根据文件路径选择语义化的 Codicon 图标与着色（模拟 VS Code 默认 Seti 图标）。
+fn file_icon_spec(path: Option<&std::path::Path>) -> (IconKind, u32) {
+    let Some(path) = path else {
+        return (IconKind::File, SIDEBAR_FG);
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "cargo.toml" | "cargo.lock" => (IconKind::Package, rgb(0xDE, 0xA5, 0x84)),
+        "package.json" | "package-lock.json" => (IconKind::FileJson, rgb(0xCB, 0xCB, 0x41)),
+        "readme.md" | "readme" => (IconKind::FileMarkdown, rgb(0x51, 0x9A, 0xBA)),
+        ".gitignore" | ".gitattributes" => (IconKind::Code, rgb(0xF1, 0x4E, 0x32)),
+        "dockerfile" | "makefile" => (IconKind::Code, rgb(0x9E, 0x9E, 0x9E)),
+        _ => match ext.as_str() {
+            "rs" => (IconKind::FileCode, rgb(0xDE, 0xA5, 0x84)),
+            "js" | "mjs" | "cjs" => (IconKind::FileCode, rgb(0xCB, 0xCB, 0x41)),
+            "ts" | "tsx" | "jsx" => (IconKind::FileCode, rgb(0x51, 0x9A, 0xBA)),
+            "json" | "jsonc" => (IconKind::FileJson, rgb(0xCB, 0xCB, 0x41)),
+            "md" | "markdown" => (IconKind::FileMarkdown, rgb(0x51, 0x9A, 0xBA)),
+            "html" | "htm" | "xhtml" | "xml" | "svg" => (IconKind::Code, rgb(0xE4, 0x4D, 0x26)),
+            "css" | "scss" | "sass" | "less" => (IconKind::Code, rgb(0x51, 0x9A, 0xBA)),
+            "py" => (IconKind::FileCode, rgb(0x51, 0x9A, 0xBA)),
+            "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" => {
+                (IconKind::Code, rgb(0x59, 0x9E, 0xFF))
+            }
+            "sh" | "bash" | "zsh" => (IconKind::Code, rgb(0x89, 0xE0, 0x51)),
+            "lock" => (IconKind::Lock, rgb(0x9E, 0x9E, 0x9E)),
+            "txt" | "log" => (IconKind::File, rgb(0x9E, 0x9E, 0x9E)),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp" => {
+                (IconKind::FileMedia, rgb(0xA0, 0x74, 0xC4))
+            }
+            "pdf" => (IconKind::FilePdf, rgb(0xE4, 0x4D, 0x26)),
+            "zip" | "gz" | "tar" | "7z" | "rar" => (IconKind::FileZip, rgb(0xE8, 0xBF, 0x5A)),
+            "exe" | "dll" | "so" | "dylib" | "bin" => {
+                (IconKind::FileBinary, rgb(0x9E, 0x9E, 0x9E))
+            }
+            "ttf" | "otf" | "woff" | "woff2" => (IconKind::File, rgb(0xE8, 0xBF, 0x5A)),
+            "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" => {
+                (IconKind::Code, rgb(0x9C, 0xDC, 0xFE))
+            }
+            "env" => (IconKind::Key, rgb(0xCB, 0xCB, 0x41)),
+            "sql" | "db" | "sqlite" => (IconKind::Database, rgb(0x9C, 0xDC, 0xFE)),
+            _ => (IconKind::File, SIDEBAR_FG),
+        },
     }
+}
+
+fn draw_file_icon(painter: &Painter, path: Option<&std::path::Path>, rect: Rect, fallback: u32) {
+    let (icon, color) = if path.is_some() {
+        file_icon_spec(path)
+    } else {
+        (IconKind::File, fallback)
+    };
+    icons::draw(painter, icon, rect, col(color), col(SIDEBAR_BG));
 }
 
 fn draw_explorer(painter: &Painter, app: &IdeApp, sidebar: Rect) {
@@ -446,11 +458,11 @@ fn draw_explorer(painter: &Painter, app: &IdeApp, sidebar: Rect) {
         let active = app.active_tab == Some(i);
         let row_hover = hovered(app, &Hit::OpenEditorsRow(i));
         let close_hover = hovered(app, &Hit::OpenEditorsClose(i));
-        let row_rect = r.inset(4.0, 1.0);
+        let row_rect = r;
         if active {
-            fill_r(&clip, row_rect, 4, LIST_ACTIVE);
+            fill(&clip, row_rect, LIST_FOCUSED);
         } else if row_hover {
-            fill_r(&clip, row_rect, 4, LIST_HOVER);
+            fill(&clip, row_rect, LIST_HOVER);
         }
         draw_file_icon(
             &clip,
@@ -535,7 +547,7 @@ fn draw_explorer(painter: &Painter, app: &IdeApp, sidebar: Rect) {
             fill_r(
                 painter,
                 btn,
-                5,
+                2,
                 if is_hover { BUTTON_HOVER } else { BUTTON_BG },
             );
             painter.text(
@@ -563,18 +575,18 @@ fn draw_explorer(painter: &Painter, app: &IdeApp, sidebar: Rect) {
         }
         let row_hover = hovered(app, &Hit::ExplorerRow(i));
         let selected = app.explorer.selected.as_deref() == Some(row.path.as_path());
-        let row_rect = r.inset(4.0, 1.0);
+        let row_rect = r;
         if selected {
-            fill_r(&rows_clip, row_rect, 4, LIST_ACTIVE);
+            fill(&rows_clip, row_rect, LIST_FOCUSED);
         } else if row_hover {
-            fill_r(&rows_clip, row_rect, 4, LIST_HOVER);
+            fill(&rows_clip, row_rect, LIST_HOVER);
         }
         // 层级缩进参考线
         for d in 0..row.depth {
             let gx = sidebar.x + 16.0 + d as f32 * TREE_INDENT + 1.0;
             painter.line_segment(
                 [pos(gx, r.y), pos(gx, r.bottom())],
-                Stroke::new(1.0_f32, col(rgb(0x3A, 0x3A, 0x3C))),
+                Stroke::new(1.0_f32, col(INDENT_GUIDE)),
             );
         }
         let indent = 8.0 + row.depth as f32 * TREE_INDENT;
@@ -587,7 +599,7 @@ fn draw_explorer(painter: &Painter, app: &IdeApp, sidebar: Rect) {
                 } else {
                     IconKind::ChevronRight
                 },
-                Rect::new(r.x + indent, r.y + 4.0, 14.0, 14.0),
+                Rect::new(r.x + indent, r.y + 3.0, 16.0, 16.0),
                 col(SIDEBAR_FG),
                 col(SIDEBAR_BG),
             );
@@ -662,19 +674,19 @@ fn draw_scrollbar_track(
     let color = if active { SCROLLBAR_HOVER } else { SCROLLBAR };
     fill_r(
         painter,
-        Rect::new(track.right() - 10.0, ty, 6.0, thumb_h),
-        3,
+        Rect::new(track.right() - 9.0, ty, 6.0, thumb_h),
+        0,
         color,
     );
 }
 
 fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
     let input = search_input_rect(sidebar);
-    fill_r(painter, input, 4, INPUT_BG);
+    fill_r(painter, input, 2, INPUT_BG);
     if app.search.focused {
-        stroke_r(painter, input, 4, INPUT_FOCUS_BORDER, 1.0);
+        stroke_r(painter, input, 2, INPUT_FOCUS_BORDER, 1.0);
     } else {
-        stroke_r(painter, input, 4, rgb(0x45, 0x45, 0x45), 1.0);
+        stroke_r(painter, input, 2, INPUT_BORDER, 1.0);
     }
     let cy = input.y + input.h / 2.0;
     let text_x = input.x + 10.0;
@@ -720,13 +732,10 @@ fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
     let toggle = search_case_toggle_rect(sidebar);
     let toggle_hover = hovered(app, &Hit::SearchCaseToggle);
     if app.search.case_sensitive {
-        fill_r(painter, toggle, 4, rgb(0x0E, 0x63, 0x9C));
-        stroke_r(painter, toggle, 4, rgb(0x00, 0x7F, 0xD4), 1.0);
+        fill_r(painter, toggle, 2, LIST_FOCUSED);
+        stroke_r(painter, toggle, 2, INPUT_FOCUS_BORDER, 1.0);
     } else if toggle_hover {
-        fill_r(painter, toggle, 4, LIST_HOVER);
-        stroke_r(painter, toggle, 4, rgb(0x55, 0x55, 0x55), 1.0);
-    } else {
-        stroke_r(painter, toggle, 4, rgb(0x3C, 0x3C, 0x3C), 1.0);
+        fill_r(painter, toggle, 2, LIST_HOVER);
     }
     painter.text(
         pos(toggle.x + toggle.w / 2.0, toggle.y + toggle.h / 2.0),
@@ -796,7 +805,7 @@ fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
             None => {
                 let is_hover = hovered(app, &Hit::SearchFileRow(row.group));
                 if is_hover {
-                    fill_r(&rows_clip, row.rect.inset(4.0, 1.0), 4, LIST_HOVER);
+                    fill(&rows_clip, row.rect, LIST_HOVER);
                 }
                 icons::draw(
                     &rows_clip,
@@ -805,14 +814,14 @@ fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
                     } else {
                         IconKind::ChevronDown
                     },
-                    Rect::new(row.rect.x + 6.0, row.rect.y + 5.0, 12.0, 12.0),
+                    Rect::new(row.rect.x + 6.0, row.rect.y + 3.0, 16.0, 16.0),
                     col(SIDEBAR_FG),
                     col(SIDEBAR_BG),
                 );
                 draw_file_icon(
                     &rows_clip,
                     Some(&group.path),
-                    Rect::new(row.rect.x + 22.0, row.rect.y + 3.0, 16.0, 16.0),
+                    Rect::new(row.rect.x + 24.0, row.rect.y + 3.0, 16.0, 16.0),
                     SIDEBAR_FG,
                 );
                 let count_text = group.matches.len().to_string();
@@ -824,13 +833,13 @@ fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
                     15.0,
                 );
                 let name_clip = rows_clip.with_clip_rect(er(Rect::new(
-                    row.rect.x + 42.0,
+                    row.rect.x + 44.0,
                     row.rect.y,
-                    (badge.x - 6.0 - (row.rect.x + 42.0)).max(0.0),
+                    (badge.x - 6.0 - (row.rect.x + 44.0)).max(0.0),
                     row.rect.h,
                 )));
                 name_clip.text(
-                    pos(row.rect.x + 42.0, row.rect.y + row.rect.h / 2.0),
+                    pos(row.rect.x + 44.0, row.rect.y + row.rect.h / 2.0),
                     Align2::LEFT_CENTER,
                     &group.name,
                     font_ui(13.0),
@@ -857,7 +866,7 @@ fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
                     },
                 );
                 if is_hover {
-                    fill_r(&rows_clip, row.rect.inset(4.0, 1.0), 4, LIST_HOVER);
+                    fill(&rows_clip, row.rect, LIST_HOVER);
                 }
                 rows_clip.text(
                     pos(row.rect.x + 28.0, row.rect.y + row.rect.h / 2.0),
@@ -940,7 +949,7 @@ fn draw_source_control(painter: &Painter, app: &IdeApp, sidebar: Rect) {
                     pos(x, y),
                     Align2::LEFT_CENTER,
                     format!("存储库：{}", ws.name),
-                    font_bold(12.0),
+                    font_bold(11.0),
                     col(SIDEBAR_FG),
                 );
                 y += 26.0;
@@ -1075,13 +1084,13 @@ fn draw_extensions(painter: &Painter, app: &IdeApp, sidebar: Rect) {
     let clip = painter.with_clip_rect(er(sidebar));
     let mut y = sidebar.y + SIDEBAR_HEADER_HEIGHT + 10.0;
     for (name, desc, glyph, color) in items {
-        let icon = Rect::new(sidebar.x + 14.0, y + 8.0, 32.0, 32.0);
-        fill_r(&clip, icon, 6, rgb(0x2D, 0x2D, 0x30));
+        let icon = Rect::new(sidebar.x + 14.0, y + 8.0, 36.0, 36.0);
+        fill_r(&clip, icon, 2, ICON_TILE_BG);
         clip.text(
             pos(icon.x + icon.w / 2.0, icon.y + icon.h / 2.0),
             Align2::CENTER_CENTER,
             glyph,
-            font_bold(14.0),
+            font_bold(15.0),
             col(color),
         );
         let text_clip = clip.with_clip_rect(er(Rect::new(
@@ -1094,22 +1103,17 @@ fn draw_extensions(painter: &Painter, app: &IdeApp, sidebar: Rect) {
             pos(icon.right() + 10.0, y + 14.0),
             Align2::LEFT_CENTER,
             name,
-            font_bold(12.0),
+            font_bold(13.0),
             col(SIDEBAR_FG),
         );
         text_clip.text(
             pos(icon.right() + 10.0, y + 32.0),
             Align2::LEFT_CENTER,
             desc,
-            font_ui(11.0),
+            font_ui(12.0),
             col(TEXT_MUTED),
         );
-        y += 54.0;
-        fill(
-            &clip,
-            Rect::new(sidebar.x + 12.0, y - 4.0, sidebar.w - 24.0, 1.0),
-            rgb(0x33, 0x33, 0x33),
-        );
+        y += 58.0;
     }
 }
 
@@ -1150,17 +1154,7 @@ fn draw_tab_bar(painter: &Painter, app: &IdeApp) {
         let active = app.active_tab == Some(i);
         let tab_hover = hovered(app, &Hit::Tab { index: i });
         let close_hover = hovered(app, &Hit::TabClose { index: i });
-        let radius = CornerRadius {
-            nw: 8,
-            ne: 8,
-            sw: 0,
-            se: 0,
-        };
-        let tab_rect = if active {
-            Rect::new(tr.rect.x + 1.0, tr.rect.y + 3.0, tr.rect.w - 2.0, tr.rect.h - 3.0)
-        } else {
-            Rect::new(tr.rect.x + 1.0, tr.rect.y + 6.0, tr.rect.w - 2.0, tr.rect.h - 6.0)
-        };
+        let tab_rect = tr.rect;
         let bg = if active {
             TAB_ACTIVE_BG
         } else if tab_hover {
@@ -1168,20 +1162,18 @@ fn draw_tab_bar(painter: &Painter, app: &IdeApp) {
         } else {
             TAB_INACTIVE_BG
         };
-        tabs_clip.rect_filled(er(tab_rect), radius, col(bg));
+        fill(&tabs_clip, tab_rect, bg);
         if active {
-            fill_r(
+            fill(
                 &tabs_clip,
-                Rect::new(tab_rect.x + 8.0, tab_rect.y, tab_rect.w - 16.0, 2.0),
-                1,
+                Rect::new(tab_rect.x, tab_rect.y, tab_rect.w, 2.0),
                 TAB_ACTIVE_BORDER_TOP,
             );
-        } else if tab_hover {
-            fill_r(
+        } else {
+            fill(
                 &tabs_clip,
-                Rect::new(tab_rect.x + 8.0, tab_rect.y, tab_rect.w - 16.0, 1.0),
-                0,
-                rgb(0x4A, 0x4A, 0x4D),
+                Rect::new(tab_rect.right() - 1.0, tab_rect.y + 5.0, 1.0, tab_rect.h - 10.0),
+                TAB_SEPARATOR,
             );
         }
         let fg = if active {
@@ -1189,17 +1181,17 @@ fn draw_tab_bar(painter: &Painter, app: &IdeApp) {
         } else {
             TAB_INACTIVE_FG
         };
-        let cy = tab_rect.y + tab_rect.h / 2.0 + if active { 1.0 } else { 0.0 };
+        let cy = tab_rect.y + tab_rect.h / 2.0;
         draw_file_icon(
             &tabs_clip,
             tab.doc.path.as_deref(),
-            Rect::new(tr.rect.x + 12.0, cy - 8.0, 16.0, 16.0),
+            Rect::new(tr.rect.x + 10.0, cy - 8.0, 16.0, 16.0),
             TAB_INACTIVE_FG,
         );
         let label_rect = Rect::new(
-            tr.rect.x + 34.0,
+            tr.rect.x + 32.0,
             tab_rect.y,
-            (tr.rect.w - 34.0 - 28.0).max(0.0),
+            (tr.rect.w - 32.0 - 28.0).max(0.0),
             tab_rect.h,
         );
         let label_clip = tabs_clip.with_clip_rect(er(label_rect));
@@ -1276,22 +1268,48 @@ fn draw_breadcrumb(painter: &Painter, app: &IdeApp) {
         parts.push(tab.doc.title.clone());
     }
     let clip = painter.with_clip_rect(er(bc));
-    let mut x = bc.x + 20.0;
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
+    let widths: Vec<f32> = parts.iter().map(|p| estimate_text_width(p, 12.0)).collect();
+    let sep_w = 12.0_f32;
+    let max_w = (bc.w - 32.0).max(0.0);
+    let seg_w = |start: usize| -> f32 {
+        widths[start..].iter().sum::<f32>() + sep_w * (parts.len() - start - 1) as f32
+    };
+    let mut start = 0usize;
+    while start + 1 < parts.len() && seg_w(start) > max_w {
+        start += 1;
+    }
+    let mut x = bc.x + 16.0;
+    if start > 0 {
+        clip.text(
+            pos(x, bc.y + bc.h / 2.0),
+            Align2::LEFT_CENTER,
+            "…",
+            font_ui(12.0),
+            col(TEXT_MUTED),
+        );
+        x += 10.0;
+        icons::draw(
+            &clip,
+            IconKind::ChevronRight,
+            Rect::new(x, bc.y + (bc.h - 12.0) / 2.0, 12.0, 12.0),
+            col(BREADCRUMB_SEPARATOR),
+            col(EDITOR_BG),
+        );
+        x += sep_w;
+    }
+    for (offset, part) in parts[start..].iter().enumerate() {
+        let i = start + offset;
+        if offset > 0 {
             icons::draw(
                 &clip,
                 IconKind::ChevronRight,
-                Rect::new(x - 2.0, bc.y + 6.0, 10.0, 10.0),
+                Rect::new(x, bc.y + (bc.h - 12.0) / 2.0, 12.0, 12.0),
                 col(BREADCRUMB_SEPARATOR),
                 col(EDITOR_BG),
             );
-            x += 12.0;
+            x += sep_w;
         }
-        let w = estimate_text_width(part, 12.0);
-        if x + w > bc.right() - 10.0 {
-            break;
-        }
+        let w = widths[i];
         let last = i + 1 == parts.len();
         let color = if last {
             BREADCRUMB_FG
@@ -1305,7 +1323,7 @@ fn draw_breadcrumb(painter: &Painter, app: &IdeApp) {
             font_ui(12.0),
             col(color),
         );
-        x += w + 4.0;
+        x += w;
     }
 }
 
@@ -1424,8 +1442,8 @@ fn draw_editor_content(painter: &Painter, app: &IdeApp) {
                 let x1 = geo.text_left + prefix[c1] * geo.char_width;
                 let r = Rect::new(x0, y + 1.0, (x1 - x0).max(2.0), geo.line_height - 2.0);
                 if app.find.current == Some(lo + mi) {
-                    fill(&clip, r, rgba(0xEA, 0x5C, 0x00, 0x9C));
-                    stroke_r(&clip, r, 1, rgb(0xFF, 0x9E, 0x64), 1.0);
+                    fill(&clip, r, FIND_MATCH_CURRENT_BG);
+                    stroke_r(&clip, r, 0, FIND_MATCH_CURRENT_BORDER, 1.0);
                 } else {
                     fill(&clip, r, FIND_MATCH);
                 }
@@ -1484,8 +1502,13 @@ fn draw_editor_content(painter: &Painter, app: &IdeApp) {
         let color = if active { SCROLLBAR_HOVER } else { SCROLLBAR };
         fill_r(
             painter,
-            Rect::new(sb.x + 3.0, ty + 2.0, 8.0, (thumb_h - 4.0).max(8.0)),
-            4,
+            Rect::new(
+                sb.right() - 9.0,
+                ty + 2.0,
+                6.0,
+                (thumb_h - 4.0).max(8.0),
+            ),
+            0,
             color,
         );
     }
@@ -1688,46 +1711,27 @@ fn draw_welcome(painter: &Painter, app: &IdeApp) {
     let wl = app.welcome_layout();
     let area = app.layout.editor;
     let clip = painter.with_clip_rect(er(area));
-    // 品牌图标 + 标题
-    let tile = Rect::new(wl.title.x, wl.title.y + 2.0, 56.0, 56.0);
-    fill_r(&clip, tile, 14, rgb(0x0E, 0x63, 0x9C));
-    clip.rect_filled(
-        er(Rect::new(tile.x + 2.0, tile.y + 2.0, tile.w - 4.0, 26.0)),
-        CornerRadius {
-            nw: 12,
-            ne: 12,
-            sw: 0,
-            se: 0,
-        },
-        col(rgba(0xFF, 0xFF, 0xFF, 0x12)),
-    );
+    // 标题：左对齐的纯文字标题，不使用品牌方块，更接近 VS Code 欢迎页的克制风格。
     clip.text(
-        pos(tile.x + tile.w / 2.0, tile.y + tile.h / 2.0 - 1.0),
-        Align2::CENTER_CENTER,
-        "W",
-        font_bold(30.0),
-        col(rgb(0xFF, 0xFF, 0xFF)),
-    );
-    clip.text(
-        pos(wl.title.x + 72.0, wl.title.y + 24.0),
+        pos(wl.title.x, wl.title.y + wl.title.h / 2.0),
         Align2::LEFT_CENTER,
         "WenCode",
-        font_bold(34.0),
-        col(rgb(0xE6, 0xE6, 0xE6)),
+        font_ui(20.0),
+        col(SIDEBAR_HEADER_FG),
     );
     clip.text(
         pos(wl.subtitle.x, wl.subtitle.y + wl.subtitle.h / 2.0),
         Align2::LEFT_CENTER,
         "原生 · 高性能 · 跨平台 IDE（兼容 VS Code 扩展生态）",
-        font_ui(13.0),
+        font_ui(12.5),
         col(TEXT_MUTED),
     );
     clip.text(
-        pos(wl.col_x, wl.start_header.y + 12.0),
+        pos(wl.col_x, wl.start_header.y + wl.start_header.h / 2.0),
         Align2::LEFT_CENTER,
         "开始",
-        font_bold(17.0),
-        col(rgb(0xCC, 0xCC, 0xCC)),
+        font_bold(13.0),
+        col(SIDEBAR_HEADER_FG),
     );
     for (rect, action) in &wl.buttons {
         let is_hover = hovered(app, &Hit::WelcomeAction(*action));
@@ -1737,41 +1741,31 @@ fn draw_welcome(painter: &Painter, app: &IdeApp) {
             WelcomeAction::OpenFolder => ("打开文件夹...", IconKind::FolderOpen),
             WelcomeAction::Recent(_) => continue,
         };
-        let bg = if is_hover { BUTTON_HOVER } else { BUTTON_BG };
-        fill_r(&clip, *rect, 5, bg);
-        stroke_r(
-            &clip,
-            *rect,
-            5,
-            if is_hover {
-                rgb(0x2B, 0x8D, 0xDE)
-            } else {
-                rgb(0x1A, 0x73, 0xB3)
-            },
-            1.0,
-        );
+        if is_hover {
+            fill_r(&clip, *rect, 2, LIST_HOVER);
+        }
         icons::draw(
             &clip,
             icon,
-            Rect::new(rect.x + 12.0, rect.y + 9.0, 16.0, 16.0),
-            col(BUTTON_FG),
-            col(bg),
+            Rect::new(rect.x + 4.0, rect.y + (rect.h - 16.0) / 2.0, 16.0, 16.0),
+            col(ACCENT),
+            col(EDITOR_BG),
         );
         clip.text(
-            pos(rect.x + 38.0, rect.y + rect.h / 2.0),
+            pos(rect.x + 28.0, rect.y + rect.h / 2.0),
             Align2::LEFT_CENTER,
             label,
             font_ui(13.0),
-            col(BUTTON_FG),
+            col(ACCENT),
         );
     }
     if let Some(rh) = wl.recent_header {
         clip.text(
-            pos(wl.col_x, rh.y + 12.0),
+            pos(wl.col_x, rh.y + rh.h / 2.0),
             Align2::LEFT_CENTER,
             "最近打开",
-            font_bold(17.0),
-            col(rgb(0xCC, 0xCC, 0xCC)),
+            font_bold(13.0),
+            col(SIDEBAR_HEADER_FG),
         );
     }
     for (rect, idx) in &wl.recents {
@@ -1780,12 +1774,12 @@ fn draw_welcome(painter: &Painter, app: &IdeApp) {
         };
         let is_hover = hovered(app, &Hit::WelcomeAction(WelcomeAction::Recent(*idx)));
         if is_hover {
-            fill_r(&clip, *rect, 4, LIST_HOVER);
+            fill_r(&clip, *rect, 2, LIST_HOVER);
         }
         draw_file_icon(
             &clip,
             Some(path),
-            Rect::new(rect.x + 4.0, rect.y + 4.0, 16.0, 16.0),
+            Rect::new(rect.x + 4.0, rect.y + (rect.h - 16.0) / 2.0, 16.0, 16.0),
             ACCENT,
         );
         let name = path
@@ -1793,45 +1787,52 @@ fn draw_welcome(painter: &Painter, app: &IdeApp) {
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
-        clip.text(
-            pos(rect.x + 26.0, rect.y + rect.h / 2.0),
+        let name_clip = clip.with_clip_rect(er(Rect::new(
+            rect.x + 28.0,
+            rect.y,
+            140.0_f32.min((rect.w - 32.0).max(0.0)),
+            rect.h,
+        )));
+        name_clip.text(
+            pos(rect.x + 28.0, rect.y + rect.h / 2.0),
             Align2::LEFT_CENTER,
             name,
-            font_ui(12.0),
-            col(ACCENT),
+            font_ui(13.0),
+            col(SIDEBAR_FG),
         );
         let parent = path
             .parent()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let detail_x = rect.x + 176.0;
         let detail_clip = clip.with_clip_rect(er(Rect::new(
-            rect.x + 180.0,
+            detail_x,
             rect.y,
-            (rect.w - 184.0).max(0.0),
+            (rect.right() - 4.0 - detail_x).max(0.0),
             rect.h,
         )));
         detail_clip.text(
-            pos(rect.x + 184.0, rect.y + rect.h / 2.0),
+            pos(detail_x, rect.y + rect.h / 2.0),
             Align2::LEFT_CENTER,
             parent,
-            font_ui(11.0),
+            font_ui(11.5),
             col(TEXT_MUTED),
         );
     }
     clip.text(
-        pos(wl.col_x, wl.shortcuts_header.y + 12.0),
+        pos(wl.col_x, wl.shortcuts_header.y + wl.shortcuts_header.h / 2.0),
         Align2::LEFT_CENTER,
         "快捷方式",
-        font_bold(17.0),
-        col(rgb(0xCC, 0xCC, 0xCC)),
+        font_bold(13.0),
+        col(SIDEBAR_HEADER_FG),
     );
     for (rect, label, keys) in &wl.shortcuts {
         clip.text(
-            pos(rect.x, rect.y + rect.h / 2.0),
+            pos(rect.x + 4.0, rect.y + rect.h / 2.0),
             Align2::LEFT_CENTER,
             *label,
-            font_ui(12.0),
-            col(rgb(0xB4, 0xB4, 0xB4)),
+            font_ui(13.0),
+            col(SIDEBAR_FG),
         );
         draw_key_chips(&clip, rect.right() - 4.0, rect.y + rect.h / 2.0, keys);
     }
@@ -1840,21 +1841,30 @@ fn draw_key_chips(painter: &Painter, right_x: f32, cy: f32, keys: &str) {
     let parts: Vec<&str> = keys.split('+').collect();
     let mut x = right_x;
     for part in parts.iter().rev() {
-        let w = estimate_text_width(part, 11.0) + 13.0;
+        let w = estimate_text_width(part, 11.0) + 12.0;
         let r = Rect::new(x - w, cy - 9.0, w, 18.0);
-        fill_r(painter, r, 4, rgb(0x3C, 0x3C, 0x3C));
-        stroke_r(painter, r, 4, rgb(0x54, 0x54, 0x54), 1.0);
+        fill_r(painter, r, 3, KEYCHIP_BG);
+        stroke_r(painter, r, 3, KEYCHIP_BORDER, 1.0);
         painter.text(
             pos(r.x + r.w / 2.0, cy),
             Align2::CENTER_CENTER,
             *part,
             font_ui(11.0),
-            col(rgb(0xCC, 0xCC, 0xCC)),
+            col(SIDEBAR_FG),
         );
         x -= w + 4.0;
     }
 }
 // ------------------------------------------------------------------ 底部面板
+
+fn panel_tab_icon(tab: PanelTab) -> IconKind {
+    match tab {
+        PanelTab::Problems => IconKind::Error,
+        PanelTab::Output => IconKind::Output,
+        PanelTab::DebugConsole => IconKind::DebugConsole,
+        PanelTab::Terminal => IconKind::Terminal,
+    }
+}
 
 fn draw_panel(painter: &Painter, app: &IdeApp, panel: Rect) {
     fill(painter, panel, PANEL_BG);
@@ -1869,30 +1879,31 @@ fn draw_panel(painter: &Painter, app: &IdeApp, panel: Rect) {
         let fg = if active {
             PANEL_TAB_ACTIVE_FG
         } else if is_hover {
-            rgb(0xE7, 0xE7, 0xE7)
+            PANEL_TAB_ACTIVE_FG
         } else {
             PANEL_TAB_FG
         };
         if is_hover && !active {
-            fill_r(
-                painter,
-                Rect::new(r.x + 2.0, r.y + 5.0, r.w - 4.0, r.h - 10.0),
-                4,
-                SECTION_HOVER,
-            );
+            fill(painter, *r, SECTION_HOVER);
         }
+        icons::draw(
+            painter,
+            panel_tab_icon(tab),
+            Rect::new(r.x + 8.0, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0),
+            col(fg),
+            col(PANEL_BG),
+        );
         painter.text(
-            pos(r.x + r.w / 2.0, r.y + r.h / 2.0),
-            Align2::CENTER_CENTER,
+            pos(r.x + 28.0, r.y + r.h / 2.0),
+            Align2::LEFT_CENTER,
             titles[i],
-            font_ui(11.0),
+            font_ui(12.0),
             col(fg),
         );
         if active {
-            fill_r(
+            fill(
                 painter,
-                Rect::new(r.x + 6.0, r.bottom() - 3.0, r.w - 12.0, 2.0),
-                1,
+                Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0),
                 PANEL_TAB_ACTIVE_BORDER,
             );
         }
@@ -2002,16 +2013,12 @@ fn draw_panel(painter: &Painter, app: &IdeApp, panel: Rect) {
 fn draw_status_bar(painter: &Painter, app: &IdeApp) {
     let bar = app.layout.status_bar;
     fill(painter, bar, STATUS_BAR_BG);
+    fill(painter, Rect::new(bar.x, bar.y, bar.w, 1.0), PANEL_BORDER);
     let (left, right) = app.status_item_rects();
     for (item, r) in left.iter().chain(right.iter()) {
         let is_hover = hovered(app, &Hit::StatusBar(*item));
         if is_hover {
-            fill_r(
-                painter,
-                Rect::new(r.x + 1.0, r.y + 2.0, r.w - 2.0, r.h - 4.0),
-                3,
-                STATUS_BAR_HOVER,
-            );
+            fill(painter, *r, STATUS_BAR_HOVER);
         }
         let fg = col(STATUS_BAR_FG);
         let bg = col(STATUS_BAR_BG);
@@ -2123,16 +2130,16 @@ fn draw_menu(painter: &Painter, app: &IdeApp, open: usize) {
         return;
     };
     let drop = menu_dropdown_rect(anchor.x, anchor.bottom(), &app.layout, &menu.entries);
-    soft_shadow(painter, drop, 8);
-    fill_r(painter, drop, 8, MENU_BG);
-    stroke_r(painter, drop, 8, MENU_BORDER, 1.0);
-    let mut y = drop.y + 5.0;
+    soft_shadow(painter, drop, 4);
+    fill_r(painter, drop, 4, MENU_BG);
+    stroke_r(painter, drop, 4, MENU_BORDER, 1.0);
+    let mut y = drop.y + 4.0;
     for (i, entry) in menu.entries.iter().enumerate() {
         match entry {
             MenuEntry::Separator => {
                 fill(
                     painter,
-                    Rect::new(drop.x + 10.0, y + 4.0, drop.w - 20.0, 1.0),
+                    Rect::new(drop.x + 8.0, y + 4.0, drop.w - 16.0, 1.0),
                     MENU_SEPARATOR,
                 );
                 y += MENU_SEPARATOR_HEIGHT;
@@ -2142,24 +2149,33 @@ fn draw_menu(painter: &Painter, app: &IdeApp, open: usize) {
                 shortcut,
                 ..
             } => {
-                let r = Rect::new(drop.x + 5.0, y, drop.w - 10.0, MENU_ITEM_HEIGHT);
-                if hovered(app, &Hit::MenuItem { menu: open, item: i }) {
-                    fill_r(painter, r, 4, MENU_SELECTION);
+                let r = Rect::new(drop.x, y, drop.w, MENU_ITEM_HEIGHT);
+                let is_hover = hovered(app, &Hit::MenuItem { menu: open, item: i });
+                if is_hover {
+                    fill(painter, r, MENU_SELECTION);
                 }
                 painter.text(
-                    pos(r.x + 10.0, r.y + r.h / 2.0),
+                    pos(r.x + 12.0, r.y + r.h / 2.0),
                     Align2::LEFT_CENTER,
                     *label,
                     font_ui(13.0),
-                    col(MENU_FG),
+                    col(if is_hover {
+                        rgb(0xFF, 0xFF, 0xFF)
+                    } else {
+                        MENU_FG
+                    }),
                 );
                 if !shortcut.is_empty() {
                     painter.text(
-                        pos(r.right() - 10.0, r.y + r.h / 2.0),
+                        pos(r.right() - 12.0, r.y + r.h / 2.0),
                         Align2::RIGHT_CENTER,
                         *shortcut,
                         font_ui(12.0),
-                        col(MENU_SHORTCUT_FG),
+                        col(if is_hover {
+                            rgb(0xFF, 0xFF, 0xFF)
+                        } else {
+                            MENU_SHORTCUT_FG
+                        }),
                     );
                 }
                 y += MENU_ITEM_HEIGHT;
@@ -2170,14 +2186,17 @@ fn draw_menu(painter: &Painter, app: &IdeApp, open: usize) {
 fn draw_palette(painter: &Painter, app: &IdeApp, p: &PaletteState) {
     let rows = p.items.len().min(PALETTE_MAX_VISIBLE).max(1);
     let rect = palette_rect(&app.layout, rows);
-    soft_shadow(painter, rect, 10);
-    fill_r(painter, rect, 10, PALETTE_BG);
-    stroke_r(painter, rect, 10, PALETTE_BORDER, 1.0);
+    soft_shadow(painter, rect, 6);
+    fill_r(painter, rect, 6, PALETTE_BG);
+    stroke_r(painter, rect, 6, PALETTE_BORDER, 1.0);
 
-    // 输入框
+    // 输入区域：与面板融为一体，仅在底部画一条分隔线。
     let input = palette_input_rect(rect);
-    fill_r(painter, input, 5, PALETTE_INPUT_BG);
-    stroke_r(painter, input, 5, rgb(0x4C, 0x4C, 0x4C), 1.0);
+    fill(
+        painter,
+        Rect::new(rect.x + 6.0, input.bottom(), rect.w - 12.0, 1.0),
+        MENU_SEPARATOR,
+    );
     let cy = input.y + input.h / 2.0;
     let mut text_x = input.x + 12.0;
     if p.mode == PaletteMode::Commands {
@@ -2247,10 +2266,9 @@ fn draw_palette(painter: &Painter, app: &IdeApp, p: &PaletteState) {
         let selected = idx == p.selected;
         let is_hover = hovered(app, &Hit::PaletteItem { index: idx });
         if selected {
-            fill_r(painter, r, 5, PALETTE_SELECTION);
-            stroke_r(painter, r, 5, PALETTE_SELECTION_BORDER, 1.0);
+            fill(painter, r, PALETTE_SELECTION);
         } else if is_hover {
-            fill_r(painter, r, 5, LIST_HOVER);
+            fill(painter, r, LIST_HOVER);
         }
         let mut x = r.x + 12.0;
         if p.mode == PaletteMode::Files {
@@ -2306,33 +2324,17 @@ fn draw_confirm(painter: &Painter, app: &IdeApp, confirm: &ConfirmState) {
         MODAL_SCRIM,
     );
     let rect = confirm_rect(&app.layout);
-    soft_shadow(painter, rect, 10);
-    fill_r(painter, rect, 10, PALETTE_BG);
-    stroke_r(painter, rect, 10, MENU_BORDER, 1.0);
-    let tile = Rect::new(rect.x + 20.0, rect.y + 18.0, 26.0, 26.0);
-    fill_r(painter, tile, 6, rgb(0x0E, 0x63, 0x9C));
-    painter.text(
-        pos(tile.x + tile.w / 2.0, tile.y + tile.h / 2.0 - 0.5),
-        Align2::CENTER_CENTER,
-        "W",
-        font_bold(15.0),
-        col(rgb(0xFF, 0xFF, 0xFF)),
-    );
-    painter.text(
-        pos(tile.right() + 10.0, tile.y + tile.h / 2.0),
-        Align2::LEFT_CENTER,
-        "WenCode",
-        font_bold(14.0),
-        col(rgb(0xE6, 0xE6, 0xE6)),
-    );
+    soft_shadow(painter, rect, 6);
+    fill_r(painter, rect, 6, PALETTE_BG);
+    stroke_r(painter, rect, 6, MENU_BORDER, 1.0);
     let msg_clip = painter.with_clip_rect(er(Rect::new(
-        rect.x + 20.0,
-        rect.y + 52.0,
-        rect.w - 40.0,
-        44.0,
+        rect.x + 24.0,
+        rect.y + 24.0,
+        rect.w - 48.0,
+        72.0,
     )));
     msg_clip.text(
-        pos(rect.x + 20.0, rect.y + 70.0),
+        pos(rect.x + 24.0, rect.y + 44.0),
         Align2::LEFT_CENTER,
         &confirm.message,
         font_ui(13.0),
@@ -2346,23 +2348,7 @@ fn draw_confirm(painter: &Painter, app: &IdeApp, confirm: &ConfirmState) {
             wencode_ide_core::app::ConfirmChoice::Cancel => ("取消", false),
         };
         if primary {
-            fill_r(
-                painter,
-                r,
-                5,
-                if is_hover { BUTTON_HOVER } else { BUTTON_BG },
-            );
-            stroke_r(
-                painter,
-                r,
-                5,
-                if is_hover {
-                    rgb(0x2B, 0x8D, 0xDE)
-                } else {
-                    rgb(0x1A, 0x73, 0xB3)
-                },
-                1.0,
-            );
+            fill_r(painter, r, 2, if is_hover { BUTTON_HOVER } else { BUTTON_BG });
             painter.text(
                 pos(r.x + r.w / 2.0, r.y + r.h / 2.0),
                 Align2::CENTER_CENTER,
@@ -2371,16 +2357,7 @@ fn draw_confirm(painter: &Painter, app: &IdeApp, confirm: &ConfirmState) {
                 col(BUTTON_FG),
             );
         } else {
-            fill_r(
-                painter,
-                r,
-                5,
-                if is_hover {
-                    BUTTON_SECONDARY_HOVER
-                } else {
-                    BUTTON_SECONDARY_BG
-                },
-            );
+            fill_r(painter, r, 2, if is_hover { BUTTON_SECONDARY_HOVER } else { BUTTON_SECONDARY_BG });
             painter.text(
                 pos(r.x + r.w / 2.0, r.y + r.h / 2.0),
                 Align2::CENTER_CENTER,
@@ -2398,27 +2375,18 @@ fn draw_about(painter: &Painter, app: &IdeApp) {
         MODAL_SCRIM,
     );
     let rect = about_rect(&app.layout);
-    soft_shadow(painter, rect, 10);
-    fill_r(painter, rect, 10, PALETTE_BG);
-    stroke_r(painter, rect, 10, MENU_BORDER, 1.0);
-    let tile = Rect::new(rect.x + 28.0, rect.y + 26.0, 44.0, 44.0);
-    fill_r(painter, tile, 10, rgb(0x0E, 0x63, 0x9C));
+    soft_shadow(painter, rect, 6);
+    fill_r(painter, rect, 6, PALETTE_BG);
+    stroke_r(painter, rect, 6, MENU_BORDER, 1.0);
     painter.text(
-        pos(tile.x + tile.w / 2.0, tile.y + tile.h / 2.0 - 1.0),
-        Align2::CENTER_CENTER,
-        "W",
-        font_bold(24.0),
-        col(rgb(0xFF, 0xFF, 0xFF)),
-    );
-    painter.text(
-        pos(tile.right() + 14.0, rect.y + 40.0),
+        pos(rect.x + 28.0, rect.y + 38.0),
         Align2::LEFT_CENTER,
         "WenCode",
-        font_bold(24.0),
-        col(rgb(0xE6, 0xE6, 0xE6)),
+        font_ui(20.0),
+        col(SIDEBAR_HEADER_FG),
     );
     painter.text(
-        pos(tile.right() + 14.0, rect.y + 64.0),
+        pos(rect.x + 28.0, rect.y + 62.0),
         Align2::LEFT_CENTER,
         "版本 0.1.0 · 原生跨平台 IDE 主界面",
         font_ui(12.0),
@@ -2426,7 +2394,7 @@ fn draw_about(painter: &Painter, app: &IdeApp) {
     );
     let lines = [
         ("界面", "Rust + eframe/egui（GPU 自绘，Windows / Linux / macOS 同一套代码）"),
-        ("高亮", "syntect（TextMate 语法 + VS Code Dark+ 配色）"),
+        ("高亮", "syntect（TextMate 语法 + VS Code Dark Modern 配色）"),
         ("图标", "VS Code Codicon 图标字体（MIT）"),
         ("Webview", "crates/webview-*（WebView2 / WebKitGTK / WKWebView / CEF）"),
     ];
@@ -2482,10 +2450,10 @@ fn draw_find_widget(painter: &Painter, app: &IdeApp) {
     }
     let f = &app.find;
     let fl = find_layout(app.layout.editor, f.show_replace);
-    let panel_bg = rgb(0x25, 0x25, 0x26);
-    soft_shadow(painter, fl.rect, 8);
-    fill_r(painter, fl.rect, 8, panel_bg);
-    stroke_r(painter, fl.rect, 8, MENU_BORDER, 1.0);
+    let panel_bg = PANEL_BG;
+    soft_shadow(painter, fl.rect, 4);
+    fill_r(painter, fl.rect, 4, panel_bg);
+    stroke_r(painter, fl.rect, 4, MENU_BORDER, 1.0);
 
     // 展开 / 收起替换行
     let toggle_hover = hovered(app, &Hit::FindToggleReplace);
@@ -2618,11 +2586,11 @@ fn draw_find_input(
     blink_on: bool,
     right_text: Option<(String, u32)>,
 ) {
-    fill_r(painter, rect, 3, INPUT_BG);
+    fill_r(painter, rect, 2, INPUT_BG);
     if focused {
-        stroke_r(painter, rect, 3, INPUT_FOCUS_BORDER, 1.0);
+        stroke_r(painter, rect, 2, INPUT_FOCUS_BORDER, 1.0);
     } else {
-        stroke_r(painter, rect, 3, rgb(0x3C, 0x3C, 0x3C), 1.0);
+        stroke_r(painter, rect, 2, INPUT_BORDER, 1.0);
     }
     let cy = rect.y + rect.h / 2.0;
     let text_x = rect.x + 8.0;
@@ -2686,13 +2654,10 @@ fn draw_find_input(
 /// 查找选项开关（Aa / ab）。
 fn draw_find_toggle(painter: &Painter, rect: Rect, label: &str, active: bool, hover: bool) {
     if active {
-        fill_r(painter, rect, 4, rgb(0x0E, 0x63, 0x9C));
-        stroke_r(painter, rect, 4, rgb(0x00, 0x7F, 0xD4), 1.0);
+        fill_r(painter, rect, 2, LIST_FOCUSED);
+        stroke_r(painter, rect, 2, INPUT_FOCUS_BORDER, 1.0);
     } else if hover {
-        fill_r(painter, rect, 4, LIST_HOVER);
-        stroke_r(painter, rect, 4, rgb(0x55, 0x55, 0x55), 1.0);
-    } else {
-        stroke_r(painter, rect, 4, rgb(0x3C, 0x3C, 0x3C), 1.0);
+        fill_r(painter, rect, 2, LIST_HOVER);
     }
     let cy = rect.y + rect.h / 2.0;
     painter.text(
@@ -2714,29 +2679,18 @@ fn draw_find_toggle(painter: &Painter, rect: Rect, label: &str, active: bool, ho
 /// 替换 / 全部替换按钮。
 fn draw_find_button(painter: &Painter, rect: Rect, label: &str, hover: bool, enabled: bool) {
     let bg = if !enabled {
-        rgb(0x2D, 0x2D, 0x30)
+        WIDGET_BG
     } else if hover {
         BUTTON_HOVER
     } else {
-        rgb(0x3A, 0x3D, 0x41)
+        BUTTON_SECONDARY_BG
     };
-    fill_r(painter, rect, 4, bg);
-    stroke_r(
-        painter,
-        rect,
-        4,
-        if enabled && hover {
-            rgb(0x00, 0x7F, 0xD4)
-        } else {
-            rgb(0x55, 0x55, 0x55)
-        },
-        1.0,
-    );
+    fill_r(painter, rect, 2, bg);
     painter.text(
         pos(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
         Align2::CENTER_CENTER,
         label,
-        font_ui(11.0),
+        font_ui(12.0),
         col(if enabled { BUTTON_FG } else { TEXT_DIM }),
     );
 }

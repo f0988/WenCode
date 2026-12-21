@@ -92,6 +92,32 @@ pub enum IconKind {
     CircleFilled,
     /// 清除全部。
     ClearAll,
+    /// 代码文件（`file-code`）。
+    FileCode,
+    /// JSON 文件（`json`）。
+    FileJson,
+    /// Markdown 文件（`markdown`）。
+    FileMarkdown,
+    /// 媒体文件（`file-media`）。
+    FileMedia,
+    /// PDF 文件（`file-pdf`）。
+    FilePdf,
+    /// 压缩包（`file-zip`）。
+    FileZip,
+    /// 二进制文件（`file-binary`）。
+    FileBinary,
+    /// 包 / 依赖清单（`package`）。
+    Package,
+    /// 锁文件（`lock`）。
+    Lock,
+    /// 密钥 / 环境变量（`key`）。
+    Key,
+    /// 数据库（`database`）。
+    Database,
+    /// 颜色 / 样式（`symbol-color`）。
+    SymbolColor,
+    /// 标记语言（`code`）。
+    Code,
 }
 
 impl IconKind {
@@ -137,6 +163,19 @@ impl IconKind {
             IconKind::DebugConsole => '\u{eb9b}',
             IconKind::CircleFilled => '\u{ea71}',
             IconKind::ClearAll => '\u{eabf}',
+            IconKind::FileCode => '\u{eae9}',
+            IconKind::FileJson => '\u{eb0f}',
+            IconKind::FileMarkdown => '\u{eb1d}',
+            IconKind::FileMedia => '\u{eaea}',
+            IconKind::FilePdf => '\u{eaeb}',
+            IconKind::FileZip => '\u{eaef}',
+            IconKind::FileBinary => '\u{eae8}',
+            IconKind::Package => '\u{eb29}',
+            IconKind::Lock => '\u{ea75}',
+            IconKind::Key => '\u{eb11}',
+            IconKind::Database => '\u{eace}',
+            IconKind::SymbolColor => '\u{eb5c}',
+            IconKind::Code => '\u{eac4}',
         }
     }
 }

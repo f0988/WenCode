@@ -256,10 +256,10 @@ pub fn title_bar_controls(title_bar: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
 
 /// 标题栏菜单项矩形。
 pub fn menu_title_rects(title_bar: Rect, titles: &[&str]) -> Vec<Rect> {
-    let mut x = title_bar.x + 36.0;
+    let mut x = title_bar.x + 8.0;
     let mut out = Vec::with_capacity(titles.len());
     for title in titles {
-        let w = estimate_text_width(title, 12.0) + 18.0;
+        let w = estimate_text_width(title, 13.0) + 16.0;
         out.push(Rect::new(x, title_bar.y, w, title_bar.h));
         x += w;
     }
@@ -299,7 +299,7 @@ pub fn menu_entry_rects(rect: Rect, entries: &[MenuEntry]) -> Vec<Option<Rect>> 
     for entry in entries {
         match entry {
             MenuEntry::Item { .. } => {
-                out.push(Some(Rect::new(rect.x + 4.0, y, rect.w - 8.0, MENU_ITEM_HEIGHT)));
+                out.push(Some(Rect::new(rect.x, y, rect.w, MENU_ITEM_HEIGHT)));
                 y += MENU_ITEM_HEIGHT;
             }
             MenuEntry::Separator => {
@@ -331,7 +331,7 @@ pub fn palette_input_rect(palette: Rect) -> Rect {
 /// 命令面板列表项矩形。
 pub fn palette_item_rect(palette: Rect, index: usize) -> Rect {
     let y = palette.y + 6.0 + PALETTE_INPUT_HEIGHT + 4.0 + index as f32 * PALETTE_ITEM_HEIGHT;
-    Rect::new(palette.x + 4.0, y, palette.w - 8.0, PALETTE_ITEM_HEIGHT)
+    Rect::new(palette.x, y, palette.w, PALETTE_ITEM_HEIGHT)
 }
 
 /// 确认对话框矩形（居中）。
@@ -479,7 +479,7 @@ pub fn panel_tab_rects(panel_header: Rect, titles: &[&str]) -> Vec<Rect> {
     let mut x = panel_header.x + 8.0;
     let mut out = Vec::with_capacity(titles.len());
     for title in titles {
-        let w = estimate_text_width(title, 11.0) + 20.0;
+        let w = estimate_text_width(title, 12.0) + 36.0;
         out.push(Rect::new(x, panel_header.y, w, panel_header.h));
         x += w;
     }
