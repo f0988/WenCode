@@ -1,15 +1,19 @@
 //! VS Code 页面侧 API 兼容脚本（`acquireVsCodeApi`）。
 //!
 //! 该脚本由 [`WebviewManager::set_script_injector`] 注入到每个 Webview 文档的
-//! `<head>` 中，只暴露跨平台一致的最小接口：
+//! `<head>` 中，对齐 VS Code 页面侧 API 的实际语义：
 //!
-//! * `acquireVsCodeApi().postMessage(data)`：向扩展宿主发送消息；
-//! * `acquireVsCodeApi().onMessage(handler)`：接收宿主消息；
+//! * `acquireVsCodeApi()` 每个页面只能成功调用一次，重复调用会抛出异常；
+//! * `postMessage(data)`：向扩展宿主发送消息；
+//! * `getState()` / `setState(state)`：保存页面本地状态，页面恢复时由
+//!   `window.__wencodeState` 提供初始值；
+//! * `onMessage(handler)`：非标准便捷包装，等价于
+//!   `window.addEventListener('message', e => handler(e.data))`。
 //!
 //! 页面 → 宿主的方向最终交给平台原生的消息通道（Windows 为 WebView2 的
 //! `window.chrome.webview.postMessage`，其他平台由对应后端暴露等价函数）；
-//! 宿主 → 页面由各后端调用 `window.__wencodeReceive(json)` 派发，本脚本把它
-//! 转成标准 `MessageEvent`，`onMessage` 只是在其上的一层薄包装。
+//! 宿主 → 页面由各后端调用 `window.__wencodeReceive(json)` 派发标准
+//! `MessageEvent`。
 //!
 //! 注意：该脚本**不**暴露任何 Node、文件系统或任意宿主接口。
 
@@ -23,16 +27,17 @@ pub const ACQUIRE_VSCODE_SCRIPT: &str = r#"(function () {
   if (window.__wencodeBridgeInstalled) { return; }
   window.__wencodeBridgeInstalled = true;
 
+  var acquired = false;
+  var state;
+  if (typeof window.__wencodeState !== 'undefined') {
+    state = window.__wencodeState;
+    try { delete window.__wencodeState; } catch (e) {}
+  }
+
   function postRaw(text) {
     try {
       if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
         window.chrome.webview.postMessage(text);
-        return true;
-      }
-      if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage_1_0) {
-        /*** postMessage_1_0;
-        window.chrome.webview.postMessage_1_0(window.chrome); ***/
-        window.chrome.webview.postMessage_1_0(text);
         return true;
       }
       if (window.webview && typeof window.webview.postMessage === 'function') {
@@ -54,7 +59,14 @@ pub const ACQUIRE_VSCODE_SCRIPT: &str = r#"(function () {
       } catch (e) {
         text = String(message);
       }
-      return postRaw(text);
+      postRaw(text);
+    },
+    getState: function () {
+      return state;
+    },
+    setState: function (newState) {
+      state = newState;
+      return newState;
     },
     onMessage: function (handler) {
       if (typeof handler !== 'function') { return; }
@@ -63,16 +75,16 @@ pub const ACQUIRE_VSCODE_SCRIPT: &str = r#"(function () {
           try { console.error('[wencode] 页面消息处理失败', e); } catch (_) {}
         }
       });
-    },
-    asWebviewUri: function (path) {
-      // 本地路径 → Webview URI 的实际映射由宿主在 Rust 侧完成，
-      // 页面只能使用扩展通过消息下发的 URI。
-      return null;
     }
   };
 
-  window.acquireVsCodeApi = function () { return api; };
-  window.acquireVsCodeApi().postMessage = api.postMessage;
+  window.acquireVsCodeApi = function () {
+    if (acquired) {
+      throw new Error('An instance of the VS Code API has already been acquired');
+    }
+    acquired = true;
+    return api;
+  };
 })();"#;
 
 /// 返回该文档需要注入的全部兼容脚本。
@@ -96,6 +108,13 @@ mod tests {
         assert!(ACQUIRE_VSCODE_SCRIPT.contains("acquireVsCodeApi"));
         assert!(!ACQUIRE_VSCODE_SCRIPT.contains("require("));
         assert!(!ACQUIRE_VSCODE_SCRIPT.contains("node:"));
+    }
+
+    #[test]
+    fn 脚本实现状态与单次获取语义() {
+        assert!(ACQUIRE_VSCODE_SCRIPT.contains("getState"));
+        assert!(ACQUIRE_VSCODE_SCRIPT.contains("setState"));
+        assert!(ACQUIRE_VSCODE_SCRIPT.contains("already been acquired"));
     }
 
     #[test]
