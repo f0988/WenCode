@@ -460,9 +460,9 @@ fn draw_explorer(painter: &Painter, app: &IdeApp, sidebar: Rect) {
         let close_hover = hovered(app, &Hit::OpenEditorsClose(i));
         let row_rect = r;
         if active {
-            fill(&clip, row_rect, LIST_FOCUSED);
+            fill(&clip, *row_rect, LIST_FOCUSED);
         } else if row_hover {
-            fill(&clip, row_rect, LIST_HOVER);
+            fill(&clip, *row_rect, LIST_HOVER);
         }
         draw_file_icon(
             &clip,
