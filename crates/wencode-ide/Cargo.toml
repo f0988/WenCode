@@ -1,0 +1,18 @@
+[package]
+name = "wencode-ide"
+description = "WenCode 主界面（跨平台原生 IDE 外壳，基于 eframe/egui 自绘）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wencode"
+path = "src/main.rs"
+
+[dependencies]
+wencode-ide-core = { path = "../wencode-ide-core" }
+eframe = "0.31.1"
+egui-notify = "0.19"
+notify = "9"
+rfd = "0.18"

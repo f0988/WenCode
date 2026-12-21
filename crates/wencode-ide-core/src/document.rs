@@ -1,0 +1,1292 @@
+//! 文本文档模型：语言识别、行存储、光标 / 选区、编辑操作与撤销重做。
+//!
+//! 文档内部统一以 `\n` 分行（每行不含换行符），保存时再按 [`Eol`] 还原为
+//! `\n` 或 `\r\n`。列号（`col`）以 Unicode 标量（`char`）计数，渲染层用
+//! [`prefix_units`] 把字符列换算成显示宽度（制表符按 4 列展开、宽字符占 2 列）。
+
+use std::path::{Path, PathBuf};
+
+use crate::theme::{MAX_FILE_BYTES, TAB_SIZE};
+
+/// 单次撤销栈最多保留的快照数。
+const MAX_UNDO: usize = 300;
+/// 撤销栈占用内存上限（字节）。
+const MAX_UNDO_BYTES: usize = 48 * 1024 * 1024;
+
+/// 编辑器语言种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Language {
+    /// 纯文本。
+    #[default]
+    PlainText,
+    /// Rust。
+    Rust,
+    /// JavaScript（含 JSX）。
+    JavaScript,
+    /// TypeScript（含 TSX）。
+    TypeScript,
+    /// JSON / JSONC。
+    Json,
+    /// HTML。
+    Html,
+    /// CSS。
+    Css,
+    /// SCSS。
+    Scss,
+    /// Markdown。
+    Markdown,
+    /// TOML。
+    Toml,
+    /// Python。
+    Python,
+    /// C。
+    C,
+    /// C++。
+    Cpp,
+    /// Shell 脚本。
+    Shell,
+    /// YAML。
+    Yaml,
+    /// XML。
+    Xml,
+}
+
+impl Language {
+    /// 根据文件路径推断语言。
+    pub fn from_path(path: &Path) -> Self {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name == "cargo.toml" || name == "cargo.lock" {
+            return Language::Toml;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        Self::from_extension(&ext)
+    }
+
+    /// 根据扩展名（不含点）推断语言。
+    pub fn from_extension(ext: &str) -> Self {
+        match ext.to_ascii_lowercase().as_str() {
+            "rs" => Language::Rust,
+            "js" | "mjs" | "cjs" | "jsx" => Language::JavaScript,
+            "ts" | "tsx" | "mts" | "cts" => Language::TypeScript,
+            "json" | "jsonc" => Language::Json,
+            "html" | "htm" | "xhtml" => Language::Html,
+            "css" => Language::Css,
+            "scss" | "sass" => Language::Scss,
+            "md" | "markdown" | "mdx" => Language::Markdown,
+            "toml" => Language::Toml,
+            "py" | "pyi" | "pyw" => Language::Python,
+            "c" | "h" => Language::C,
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
+            "sh" | "bash" | "zsh" | "fish" => Language::Shell,
+            "yaml" | "yml" => Language::Yaml,
+            "xml" | "svg" | "plist" | "xaml" => Language::Xml,
+            _ => Language::PlainText,
+        }
+    }
+
+    /// 状态栏中显示的语言名称。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Language::PlainText => "纯文本",
+            Language::Rust => "Rust",
+            Language::JavaScript => "JavaScript",
+            Language::TypeScript => "TypeScript",
+            Language::Json => "JSON",
+            Language::Html => "HTML",
+            Language::Css => "CSS",
+            Language::Scss => "SCSS",
+            Language::Markdown => "Markdown",
+            Language::Toml => "TOML",
+            Language::Python => "Python",
+            Language::C => "C",
+            Language::Cpp => "C++",
+            Language::Shell => "Shell 脚本",
+            Language::Yaml => "YAML",
+            Language::Xml => "XML",
+        }
+    }
+
+    /// 传给 syntect 的首选扩展名；`None` 表示不做语法高亮。
+    pub fn syntax_extension(self) -> Option<&'static str> {
+        match self {
+            Language::PlainText => None,
+            Language::Rust => Some("rs"),
+            Language::JavaScript => Some("js"),
+            Language::TypeScript => Some("ts"),
+            Language::Json => Some("json"),
+            Language::Html => Some("html"),
+            Language::Css => Some("css"),
+            Language::Scss => Some("scss"),
+            Language::Markdown => Some("md"),
+            Language::Toml => Some("toml"),
+            Language::Python => Some("py"),
+            Language::C => Some("c"),
+            Language::Cpp => Some("cpp"),
+            Language::Shell => Some("sh"),
+            Language::Yaml => Some("yaml"),
+            Language::Xml => Some("xml"),
+        }
+    }
+}
+
+/// 行尾序列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Eol {
+    /// `\n`。
+    #[default]
+    Lf,
+    /// `\r\n`。
+    CrLf,
+}
+
+impl Eol {
+    /// 状态栏显示文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Eol::Lf => "LF",
+            Eol::CrLf => "CRLF",
+        }
+    }
+
+    /// 实际序列。
+    pub fn sequence(self) -> &'static str {
+        match self {
+            Eol::Lf => "\n",
+            Eol::CrLf => "\r\n",
+        }
+    }
+}
+
+/// 文本位置（0 起始的行号与字符列号）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cursor {
+    /// 行号。
+    pub line: usize,
+    /// 字符列号。
+    pub col: usize,
+}
+
+impl Cursor {
+    /// 构造位置。
+    pub fn new(line: usize, col: usize) -> Self {
+        Self { line, col }
+    }
+}
+
+/// 选区：`anchor` 是拖选起点，`head` 是活动端（光标位置）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    /// 选区锚点。
+    pub anchor: Cursor,
+    /// 选区活动端。
+    pub head: Cursor,
+}
+
+impl Selection {
+    /// 构造选区。
+    pub fn new(anchor: Cursor, head: Cursor) -> Self {
+        Self { anchor, head }
+    }
+
+    /// 规范化后的 `(起点, 终点)`，保证起点不大于终点。
+    pub fn normalized(&self) -> (Cursor, Cursor) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// 是否为空选区。
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+/// 字符在等宽字体中的显示宽度单位（宽字符 2，其余 1）。
+pub fn char_units(c: char) -> f32 {
+    let cp = c as u32;
+    let wide = (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE30..=0xFE4F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x3FFFD).contains(&cp);
+    if wide {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// 一行的“字符列 → 显示宽度”前缀表，长度 = 字符数 + 1。
+///
+/// 制表符按 `tab_size` 对齐展开；`prefix[i]` 表示第 `i` 个字符之前的显示宽度。
+pub fn prefix_units(line: &str, tab_size: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(line.chars().count() + 1);
+    let mut units = 0.0f32;
+    out.push(0.0);
+    let ts = tab_size.max(1) as f32;
+    for c in line.chars() {
+        if c == '\t' {
+            units = ((units / ts).floor() + 1.0) * ts;
+        } else {
+            units += char_units(c);
+        }
+        out.push(units);
+    }
+    out
+}
+
+/// 一行的显示宽度（单位数）。
+pub fn line_units(line: &str, tab_size: usize) -> f32 {
+    let mut units = 0.0f32;
+    let ts = tab_size.max(1) as f32;
+    for c in line.chars() {
+        if c == '\t' {
+            units = ((units / ts).floor() + 1.0) * ts;
+        } else {
+            units += char_units(c);
+        }
+    }
+    units
+}
+
+/// 把显示宽度换算为最接近的字符列（用于鼠标点击定位光标）。
+pub fn col_at_units(prefix: &[f32], units: f32) -> usize {
+    if prefix.len() <= 1 {
+        return 0;
+    }
+    let units = units.max(0.0);
+    for i in 0..prefix.len() - 1 {
+        let mid = (prefix[i] + prefix[i + 1]) / 2.0;
+        if units < mid {
+            return i;
+        }
+    }
+    prefix.len() - 1
+}
+
+/// 字符列 → 字节偏移。
+pub fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+/// 字节偏移 → 字符列。
+pub fn byte_to_char(s: &str, byte_idx: usize) -> usize {
+    s[..byte_idx.min(s.len())].chars().count()
+}
+
+/// 是否为单词字符（用于 Ctrl+←/→ 与双击选词）。
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    lines: Vec<String>,
+    cursor: Cursor,
+    selection: Option<Selection>,
+    modified: bool,
+}
+
+/// 文本文档。
+#[derive(Clone)]
+pub struct Document {
+    /// 文件路径；`None` 表示未保存的新建文件。
+    pub path: Option<PathBuf>,
+    /// 标签页与窗口标题显示的名称。
+    pub title: String,
+    /// 语言。
+    pub language: Language,
+    /// 文本行（至少一行，不含换行符）。
+    pub lines: Vec<String>,
+    /// 行尾序列。
+    pub eol: Eol,
+    /// 是否有未保存修改。
+    pub modified: bool,
+    /// 是否只读（二进制 / 超大文件占位）。
+    pub read_only: bool,
+    /// 占位提示（二进制或超大文件时非空）。
+    pub message: Option<String>,
+    /// 光标位置。
+    pub cursor: Cursor,
+    /// 当前选区。
+    pub selection: Option<Selection>,
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
+    undo_bytes: usize,
+}
+
+impl Document {
+    /// 创建空白未命名文档。
+    pub fn empty(title: impl Into<String>, language: Language) -> Self {
+        Self {
+            path: None,
+            title: title.into(),
+            language,
+            lines: vec![String::new()],
+            eol: Eol::Lf,
+            modified: false,
+            read_only: false,
+            message: None,
+            cursor: Cursor::default(),
+            selection: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            undo_bytes: 0,
+        }
+    }
+
+    /// 从原始文本构建文档（自动识别 CRLF、去除 BOM、规范化换行）。
+    pub fn from_text(
+        path: Option<PathBuf>,
+        title: impl Into<String>,
+        language: Language,
+        raw: &str,
+    ) -> Self {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let eol = if raw.contains("\r\n") { Eol::CrLf } else { Eol::Lf };
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<String> = normalized.split('\n').map(|s| s.to_string()).collect();
+        let lines = if lines.is_empty() {
+            vec![String::new()]
+        } else {
+            lines
+        };
+        Self {
+            path,
+            title: title.into(),
+            language,
+            lines,
+            eol,
+            modified: false,
+            read_only: false,
+            message: None,
+            cursor: Cursor::default(),
+            selection: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            undo_bytes: 0,
+        }
+    }
+
+    /// 读取本地文件。二进制或超过大小上限时返回带提示的只读占位文档。
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("无法读取文件信息：{e}"))?;
+        if meta.is_dir() {
+            return Err("目标是文件夹，无法作为文本文件打开".into());
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled")
+            .to_string();
+        let language = Language::from_path(path);
+        if meta.len() > MAX_FILE_BYTES {
+            let mb = meta.len() as f64 / (1024.0 * 1024.0);
+            return Ok(Self::placeholder(
+                path,
+                name,
+                language,
+                format!("该文件较大（{mb:.1} MB），超过 2 MB 的文本编辑器上限，无法显示。"),
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            return Ok(Self::placeholder(
+                path,
+                name,
+                language,
+                "该文件是二进制文件，无法在文本编辑器中显示。".into(),
+            ));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let mut doc = Self::from_text(Some(path.to_path_buf()), name, language, &text);
+        doc.modified = false;
+        Ok(doc)
+    }
+
+    fn placeholder(
+        path: &Path,
+        title: String,
+        language: Language,
+        message: String,
+    ) -> Self {
+        let mut doc = Self::empty(title, language);
+        doc.path = Some(path.to_path_buf());
+        doc.read_only = true;
+        doc.message = Some(message);
+        doc
+    }
+
+    /// 拼接为完整文本（使用文档的行尾序列）。
+    pub fn to_text(&self) -> String {
+        self.lines.join(self.eol.sequence())
+    }
+
+    /// 行数（至少为 1）。
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// 取某行文本。
+    pub fn line(&self, line: usize) -> &str {
+        self.lines.get(line).map(String::as_str).unwrap_or("")
+    }
+
+    /// 某行的字符数。
+    pub fn line_len(&self, line: usize) -> usize {
+        self.line(line).chars().count()
+    }
+
+    /// 全文最大显示宽度（单位数）。
+    pub fn max_line_units(&self) -> f32 {
+        self.lines
+            .iter()
+            .map(|l| line_units(l, TAB_SIZE))
+            .fold(0.0, f32::max)
+    }
+
+    /// 文档末尾位置。
+    pub fn end_pos(&self) -> Cursor {
+        let line = self.lines.len().saturating_sub(1);
+        Cursor::new(line, self.line_len(line))
+    }
+
+    /// 把任意位置限制在文档范围内。
+    pub fn clamp_pos(&self, pos: Cursor) -> Cursor {
+        let line = pos.line.min(self.lines.len().saturating_sub(1));
+        let col = pos.col.min(self.line_len(line));
+        Cursor::new(line, col)
+    }
+
+    /// 规范化后的选区范围；无选区时返回 `None`。
+    pub fn selection_range(&self) -> Option<(Cursor, Cursor)> {
+        self.selection
+            .filter(|s| !s.is_empty())
+            .map(|s| s.normalized())
+    }
+
+    /// 选区文本（无选区返回 `None`）。
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection_range()?;
+        if start.line == end.line {
+            let line = self.line(start.line);
+            let a = char_to_byte(line, start.col);
+            let b = char_to_byte(line, end.col);
+            return Some(line[a..b].to_string());
+        }
+        let mut out = String::new();
+        let first = self.line(start.line);
+        out.push_str(&first[char_to_byte(first, start.col)..]);
+        for line in start.line + 1..end.line {
+            out.push('\n');
+            out.push_str(self.line(line));
+        }
+        out.push('\n');
+        let last = self.line(end.line);
+        out.push_str(&last[..char_to_byte(last, end.col)]);
+        Some(out)
+    }
+
+    // ------------------------------------------------------------ 撤销 / 重做
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            lines: self.lines.clone(),
+            cursor: self.cursor,
+            selection: self.selection,
+            modified: self.modified,
+        }
+    }
+
+    fn snapshot_bytes(lines: &[String]) -> usize {
+        lines.iter().map(|l| l.len() + 24).sum()
+    }
+
+    fn restore(&mut self, snap: Snapshot) {
+        self.lines = snap.lines;
+        self.cursor = self.clamp_pos(snap.cursor);
+        self.selection = snap.selection;
+        self.modified = snap.modified;
+    }
+
+    fn push_undo(&mut self) {
+        let snap = self.snapshot();
+        let bytes = Self::snapshot_bytes(&snap.lines);
+        self.undo_stack.push(snap);
+        self.undo_bytes = self.undo_bytes.saturating_add(bytes);
+        while self.undo_stack.len() > MAX_UNDO || self.undo_bytes > MAX_UNDO_BYTES {
+            if self.undo_stack.is_empty() {
+                break;
+            }
+            let old = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(Self::snapshot_bytes(&old.lines));
+        }
+        self.redo_stack.clear();
+    }
+
+    /// 是否可撤销。
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// 是否可重做。
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// 撤销一步。
+    pub fn undo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.undo_bytes = self
+            .undo_bytes
+            .saturating_sub(Self::snapshot_bytes(&prev.lines));
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.restore(prev);
+        true
+    }
+
+    /// 重做一步。
+    pub fn redo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        self.undo_bytes = self
+            .undo_bytes
+            .saturating_add(Self::snapshot_bytes(&next.lines));
+        self.restore(next);
+        true
+    }
+
+    // ------------------------------------------------------------ 编辑
+
+    /// 删除当前选区（不记录撤销，内部使用）；返回是否删除了内容。
+    fn delete_selection_inner(&mut self) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            return false;
+        };
+        if start.line == end.line {
+            let line = &mut self.lines[start.line];
+            let a = char_to_byte(line, start.col);
+            let b = char_to_byte(line, end.col);
+            line.replace_range(a..b, "");
+        } else {
+            let start_line = self.lines[start.line].clone();
+            let end_line = self.lines[end.line].clone();
+            let a = char_to_byte(&start_line, start.col);
+            let b = char_to_byte(&end_line, end.col);
+            let merged = format!("{}{}", &start_line[..a], &end_line[b..]);
+            self.lines.splice(start.line..=end.line, [merged]);
+        }
+        self.cursor = start;
+        self.selection = None;
+        true
+    }
+
+    /// 插入文本（可包含换行），替换当前选区。
+    pub fn insert_text(&mut self, text: &str) {
+        if self.read_only || text.is_empty() {
+            return;
+        }
+        self.push_undo();
+        self.insert_text_inner(text);
+    }
+
+    /// 在已记录撤销快照的前提下插入文本并替换当前选区。
+    fn insert_text_inner(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.delete_selection_inner();
+        let parts: Vec<&str> = normalized.split('\n').collect();
+        let (line, col) = (self.cursor.line, self.cursor.col);
+        if parts.len() == 1 {
+            let cur = &mut self.lines[line];
+            let byte = char_to_byte(cur, col);
+            cur.insert_str(byte, parts[0]);
+            self.cursor.col = col + parts[0].chars().count();
+        } else {
+            let cur_line = self.lines[line].clone();
+            let byte = char_to_byte(&cur_line, col);
+            let prefix = &cur_line[..byte];
+            let suffix = &cur_line[byte..];
+            let mut new_lines = Vec::with_capacity(parts.len());
+            new_lines.push(format!("{prefix}{}", parts[0]));
+            for mid in &parts[1..parts.len() - 1] {
+                new_lines.push((*mid).to_string());
+            }
+            let last = parts[parts.len() - 1];
+            new_lines.push(format!("{last}{suffix}"));
+            let last_col = last.chars().count();
+            self.lines.splice(line..=line, new_lines);
+            self.cursor = Cursor::new(line + parts.len() - 1, last_col);
+        }
+        self.selection = None;
+        self.modified = true;
+    }
+
+    /// 用 `text` 替换指定范围（单次撤销快照），`text` 可以为空（等价于删除）。
+    /// 返回是否修改了文档。
+    pub fn replace_range(&mut self, start: Cursor, end: Cursor, text: &str) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let start = self.clamp_pos(start);
+        let end = self.clamp_pos(end);
+        if start > end || (start == end && text.is_empty()) {
+            return false;
+        }
+        self.push_undo();
+        self.cursor = start;
+        self.selection = Some(Selection::new(start, end));
+        if text.is_empty() {
+            self.delete_selection_inner();
+            self.modified = true;
+        } else {
+            self.insert_text_inner(text);
+        }
+        true
+    }
+
+    /// 整体替换文本行（单次撤销快照），用于“全部替换”等批量编辑。
+    /// 返回是否修改了文档。
+    pub fn replace_lines(
+        &mut self,
+        new_lines: Vec<String>,
+        cursor: Cursor,
+        selection: Option<Selection>,
+    ) -> bool {
+        if self.read_only || new_lines.is_empty() || self.lines == new_lines {
+            return false;
+        }
+        self.push_undo();
+        self.lines = new_lines;
+        self.cursor = self.clamp_pos(cursor);
+        self.selection = selection;
+        self.modified = true;
+        true
+    }
+
+    /// 回车换行，带基础自动缩进（`{`、`[`、`(` 后多缩进一级，支持闭合括号对齐）。
+    pub fn insert_newline(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let line_text = self.line(self.cursor.line).to_string();
+        let chars: Vec<char> = line_text.chars().collect();
+        let col = self.cursor.col.min(chars.len());
+        let before: String = chars[..col].iter().collect();
+        let after_first = chars.get(col).copied();
+        let leading: String = chars
+            .iter()
+            .take_while(|c| **c == ' ' || **c == '\t')
+            .collect();
+        let trimmed = before.trim_end();
+        let last_char = trimmed.chars().last();
+        let extra = match last_char {
+            Some('{') | Some('[') | Some('(') => !matches!(self.language, Language::Markdown),
+            Some(':') => matches!(self.language, Language::Json | Language::Python),
+            _ => false,
+        };
+        let closing = after_first
+            .map(|c| matches!(c, '}' | ']' | ')'))
+            .unwrap_or(false);
+        if extra && closing {
+            let indent = format!("{leading}    ");
+            let text = format!("\n{indent}\n{leading}");
+            self.insert_text(&text);
+            // 光标移到闭合括号上一行的缩进末尾
+            let line = self.cursor.line.saturating_sub(1);
+            self.cursor = Cursor::new(line, indent.chars().count());
+            self.selection = None;
+        } else if extra {
+            let text = format!("\n{leading}    ");
+            self.insert_text(&text);
+        } else {
+            let text = format!("\n{leading}");
+            self.insert_text(&text);
+        }
+    }
+
+    /// Tab 键：多行选区时缩进所选行，否则插入空格到下一个制表位。
+    pub fn insert_tab(&mut self) {
+        if self.read_only {
+            return;
+        }
+        if let Some((start, end)) = self.selection_range() {
+            if start.line != end.line {
+                self.push_undo();
+                for line in start.line..=end.line {
+                    self.lines[line].insert_str(0, "    ");
+                }
+                self.cursor = Cursor::new(end.line, end.col + 4);
+                self.selection = Some(Selection::new(
+                    Cursor::new(start.line, start.col + 4),
+                    self.cursor,
+                ));
+                self.modified = true;
+                return;
+            }
+        }
+        let line_text = self.line(self.cursor.line).to_string();
+        let prefix = prefix_units(&line_text, TAB_SIZE);
+        let col = self.cursor.col.min(prefix.len() - 1);
+        let units = prefix[col];
+        let spaces = (TAB_SIZE as f32 - (units % TAB_SIZE as f32)) as usize;
+        let spaces = if spaces == 0 { TAB_SIZE } else { spaces };
+        self.insert_text(&" ".repeat(spaces));
+    }
+
+    /// Shift+Tab：对当前行或所选多行减少一级缩进（最多 4 个空格或一个制表符）。
+    pub fn outdent(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let (first, last) = match self.selection_range() {
+            Some((start, end)) if start.line != end.line => (start.line, end.line),
+            _ => (self.cursor.line, self.cursor.line),
+        };
+        self.push_undo();
+        let mut removed_at_cursor = 0usize;
+        for line in first..=last {
+            let text = self.lines[line].clone();
+            let chars: Vec<char> = text.chars().collect();
+            let mut remove = 0usize;
+            if chars.first() == Some(&'\t') {
+                remove = 1;
+            } else {
+                while remove < TAB_SIZE && chars.get(remove) == Some(&' ') {
+                    remove += 1;
+                }
+            }
+            if remove > 0 {
+                let byte = char_to_byte(&text, remove);
+                self.lines[line] = text[byte..].to_string();
+            }
+            if line == self.cursor.line {
+                removed_at_cursor = remove;
+            }
+        }
+        self.cursor.col = self.cursor.col.saturating_sub(removed_at_cursor);
+        self.selection = None;
+        self.modified = true;
+    }
+
+    /// 退格。返回是否修改了文档。
+    pub fn backspace(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        if self.selection_range().is_some() {
+            self.push_undo();
+            self.delete_selection_inner();
+            self.modified = true;
+            return true;
+        }
+        let (line, col) = (self.cursor.line, self.cursor.col);
+        if col > 0 {
+            self.push_undo();
+            let text = self.lines[line].clone();
+            let chars: Vec<char> = text.chars().collect();
+            let start_byte = char_to_byte(&text, col - 1);
+            let end_byte = char_to_byte(&text, col);
+            let mut new_line = String::with_capacity(text.len());
+            new_line.push_str(&text[..start_byte]);
+            new_line.push_str(&text[end_byte..]);
+            self.lines[line] = new_line;
+            self.cursor.col = col - 1;
+            let _ = chars;
+            self.modified = true;
+            true
+        } else if line > 0 {
+            self.push_undo();
+            let prev_len = self.line_len(line - 1);
+            let cur = self.lines.remove(line);
+            let prev = &mut self.lines[line - 1];
+            prev.push_str(&cur);
+            self.cursor = Cursor::new(line - 1, prev_len);
+            self.modified = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Delete 键（向后删除）。返回是否修改了文档。
+    pub fn delete(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        if self.selection_range().is_some() {
+            self.push_undo();
+            self.delete_selection_inner();
+            self.modified = true;
+            return true;
+        }
+        let (line, col) = (self.cursor.line, self.cursor.col);
+        let len = self.line_len(line);
+        if col < len {
+            self.push_undo();
+            let text = self.lines[line].clone();
+            let start_byte = char_to_byte(&text, col);
+            let end_byte = char_to_byte(&text, col + 1);
+            let mut new_line = String::with_capacity(text.len());
+            new_line.push_str(&text[..start_byte]);
+            new_line.push_str(&text[end_byte..]);
+            self.lines[line] = new_line;
+            self.modified = true;
+            true
+        } else if line + 1 < self.lines.len() {
+            self.push_undo();
+            let next = self.lines.remove(line + 1);
+            self.lines[line].push_str(&next);
+            self.modified = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 删除当前行（或所选多行）。
+    pub fn delete_line(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let (first, last) = match self.selection_range() {
+            Some((start, end)) if start.line != end.line => (start.line, end.line),
+            _ => (self.cursor.line, self.cursor.line),
+        };
+        self.push_undo();
+        let count = last - first + 1;
+        if count >= self.lines.len() {
+            self.lines = vec![String::new()];
+            self.cursor = Cursor::default();
+        } else {
+            self.lines.drain(first..=last);
+            let line = first.min(self.lines.len() - 1);
+            let col = self.cursor.col.min(self.line_len(line));
+            self.cursor = Cursor::new(line, col);
+        }
+        self.selection = None;
+        self.modified = true;
+    }
+
+    /// 剪切选区并返回被剪切的文本。
+    pub fn cut(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        if self.read_only {
+            return None;
+        }
+        self.push_undo();
+        self.delete_selection_inner();
+        self.modified = true;
+        Some(text)
+    }
+
+    /// 保存到当前路径。未指定路径时返回错误（由上层触发“另存为”）。
+    pub fn save(&mut self) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Err("尚未指定保存路径".into());
+        };
+        if self.read_only {
+            return Err("只读文档无法保存".into());
+        }
+        std::fs::write(&path, self.to_text().as_bytes()).map_err(|e| format!("保存失败：{e}"))?;
+        self.modified = false;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ 光标与选区
+
+    /// 把光标移到指定位置；`extend` 为真时扩展选区。
+    pub fn set_cursor(&mut self, pos: Cursor, extend: bool) {
+        let pos = self.clamp_pos(pos);
+        if extend {
+            let anchor = self.selection.map(|s| s.anchor).unwrap_or(self.cursor);
+            self.cursor = pos;
+            self.selection = if anchor == pos {
+                None
+            } else {
+                Some(Selection::new(anchor, pos))
+            };
+        } else {
+            self.cursor = pos;
+            self.selection = None;
+        }
+    }
+
+    /// 拖拽选择：固定锚点，移动活动端。
+    pub fn drag_select(&mut self, anchor: Cursor, head: Cursor) {
+        let anchor = self.clamp_pos(anchor);
+        let head = self.clamp_pos(head);
+        self.cursor = head;
+        self.selection = if anchor == head {
+            None
+        } else {
+            Some(Selection::new(anchor, head))
+        };
+    }
+
+    /// 全选。
+    pub fn select_all(&mut self) {
+        let start = Cursor::new(0, 0);
+        let end = self.end_pos();
+        if start == end {
+            self.selection = None;
+            self.cursor = start;
+        } else {
+            self.cursor = end;
+            self.selection = Some(Selection::new(start, end));
+        }
+    }
+
+    /// 双击选中单词。
+    pub fn select_word_at(&mut self, pos: Cursor) {
+        let pos = self.clamp_pos(pos);
+        let line = self.line(pos.line).to_string();
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            self.cursor = pos;
+            self.selection = None;
+            return;
+        }
+        // 点击位置在字符右侧时视为该字符
+        let idx = if pos.col >= chars.len() {
+            chars.len() - 1
+        } else {
+            pos.col
+        };
+        if !is_word_char(chars[idx]) {
+            let start = Cursor::new(pos.line, idx);
+            let end = Cursor::new(pos.line, idx + 1);
+            self.selection = Some(Selection::new(start, end));
+            self.cursor = end;
+            return;
+        }
+        let mut start = idx;
+        while start > 0 && is_word_char(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && is_word_char(chars[end]) {
+            end += 1;
+        }
+        self.selection = Some(Selection::new(
+            Cursor::new(pos.line, start),
+            Cursor::new(pos.line, end),
+        ));
+        self.cursor = Cursor::new(pos.line, end);
+    }
+
+    /// 三击选中整行。
+    pub fn select_line_at(&mut self, line: usize) {
+        let line = line.min(self.lines.len().saturating_sub(1));
+        let len = self.line_len(line);
+        self.selection = Some(Selection::new(Cursor::new(line, 0), Cursor::new(line, len)));
+        self.cursor = Cursor::new(line, len);
+    }
+
+    fn word_left_col(line: &str, col: usize) -> usize {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = col.min(chars.len());
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && is_word_char(chars[i - 1]) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn word_right_col(line: &str, col: usize) -> usize {
+        let chars: Vec<char> = line.chars().collect();
+        let len = chars.len();
+        let mut i = col.min(len);
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i < len && is_word_char(chars[i]) {
+            while i < len && is_word_char(chars[i]) {
+                i += 1;
+            }
+        } else if i < len {
+            i += 1;
+        }
+        i
+    }
+
+    /// 左移光标。
+    pub fn move_left(&mut self, extend: bool, by_word: bool) {
+        if !extend {
+            if let Some((start, _)) = self.selection_range() {
+                self.cursor = start;
+                self.selection = None;
+                return;
+            }
+        }
+        let (line, col) = (self.cursor.line, self.cursor.col);
+        let pos = if by_word && col > 0 {
+            let col = Self::word_left_col(self.line(line), col);
+            Cursor::new(line, col)
+        } else if col > 0 {
+            Cursor::new(line, col - 1)
+        } else if line > 0 {
+            Cursor::new(line - 1, self.line_len(line - 1))
+        } else {
+            Cursor::new(0, 0)
+        };
+        self.set_cursor(pos, extend);
+    }
+
+    /// 右移光标。
+    pub fn move_right(&mut self, extend: bool, by_word: bool) {
+        if !extend {
+            if let Some((_, end)) = self.selection_range() {
+                self.cursor = end;
+                self.selection = None;
+                return;
+            }
+        }
+        let (line, col) = (self.cursor.line, self.cursor.col);
+        let len = self.line_len(line);
+        let pos = if by_word && col < len {
+            let col = Self::word_right_col(self.line(line), col);
+            Cursor::new(line, col)
+        } else if col < len {
+            Cursor::new(line, col + 1)
+        } else if line + 1 < self.lines.len() {
+            Cursor::new(line + 1, 0)
+        } else {
+            Cursor::new(line, len)
+        };
+        self.set_cursor(pos, extend);
+    }
+
+    /// 上移一行。
+    pub fn move_up(&mut self, extend: bool) {
+        let line = self.cursor.line.saturating_sub(1);
+        let col = self.cursor.col.min(self.line_len(line));
+        self.set_cursor(Cursor::new(line, col), extend);
+    }
+
+    /// 下移一行。
+    pub fn move_down(&mut self, extend: bool) {
+        let line = (self.cursor.line + 1).min(self.lines.len().saturating_sub(1));
+        let col = self.cursor.col.min(self.line_len(line));
+        self.set_cursor(Cursor::new(line, col), extend);
+    }
+
+    /// Home：智能跳到行首第一个非空白字符，已在则跳到第 0 列；`ctrl` 跳到文档开头。
+    pub fn move_home(&mut self, extend: bool, ctrl: bool) {
+        let pos = if ctrl {
+            Cursor::new(0, 0)
+        } else {
+            let line = self.cursor.line;
+            let text = self.line(line);
+            let first_non_ws = text
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .count();
+            let col = if self.cursor.col == first_non_ws && first_non_ws != 0 {
+                0
+            } else {
+                first_non_ws
+            };
+            Cursor::new(line, col)
+        };
+        self.set_cursor(pos, extend);
+    }
+
+    /// End：跳到行尾；`ctrl` 跳到文档末尾。
+    pub fn move_end(&mut self, extend: bool, ctrl: bool) {
+        let pos = if ctrl {
+            self.end_pos()
+        } else {
+            Cursor::new(self.cursor.line, self.line_len(self.cursor.line))
+        };
+        self.set_cursor(pos, extend);
+    }
+
+    /// 翻页。`dir` 为 -1 向上、1 向下。
+    pub fn move_page(&mut self, extend: bool, dir: i32, rows: usize) {
+        let rows = rows.max(1);
+        let last = self.lines.len().saturating_sub(1);
+        let line = if dir < 0 {
+            self.cursor.line.saturating_sub(rows)
+        } else {
+            (self.cursor.line + rows).min(last)
+        };
+        let col = self.cursor.col.min(self.line_len(line));
+        self.set_cursor(Cursor::new(line, col), extend);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(text: &str) -> Document {
+        Document::from_text(None, "test.rs", Language::Rust, text)
+    }
+
+    #[test]
+    fn 换行与_eol_规范化() {
+        let d = doc("a\r\nb\r\n");
+        assert_eq!(d.eol, Eol::CrLf);
+        assert_eq!(d.lines, vec!["a", "b", ""]);
+        assert_eq!(d.to_text(), "a\r\nb\r\n");
+        let d = doc("a\nb");
+        assert_eq!(d.eol, Eol::Lf);
+        assert_eq!(d.to_text(), "a\nb");
+    }
+
+    #[test]
+    fn 插入文本与撤销重做() {
+        let mut d = doc("hello");
+        d.set_cursor(Cursor::new(0, 5), false);
+        d.insert_text(" world");
+        assert_eq!(d.line(0), "hello world");
+        assert!(d.modified);
+        assert!(d.undo());
+        assert_eq!(d.line(0), "hello");
+        assert!(d.redo());
+        assert_eq!(d.line(0), "hello world");
+    }
+
+    #[test]
+    fn 多行插入与删除选区() {
+        let mut d = doc("abcd\nefgh");
+        d.set_cursor(Cursor::new(0, 2), false);
+        d.insert_text("X\nY");
+        assert_eq!(d.lines, vec!["abX", "Ycd", "efgh"]);
+        assert_eq!(d.cursor, Cursor::new(1, 1));
+        // 选中 "bX\nYc" 并删除
+        d.selection = Some(Selection::new(Cursor::new(0, 1), Cursor::new(1, 2)));
+        assert_eq!(d.selected_text().unwrap(), "bX\nYc");
+        assert!(d.backspace());
+        assert_eq!(d.lines, vec!["ad", "efgh"]);
+        assert_eq!(d.cursor, Cursor::new(0, 1));
+    }
+
+    #[test]
+    fn 自动缩进与闭合括号() {
+        let mut d = doc("fn main() {");
+        d.set_cursor(Cursor::new(0, 11), false);
+        d.insert_newline();
+        assert_eq!(d.lines, vec!["fn main() {", "    "]);
+        assert_eq!(d.cursor, Cursor::new(1, 4));
+
+        let mut d = doc("fn main() {}");
+        d.set_cursor(Cursor::new(0, 11), false);
+        d.insert_newline();
+        assert_eq!(d.lines, vec!["fn main() {", "    ", "}"]);
+        assert_eq!(d.cursor, Cursor::new(1, 4));
+    }
+
+    #[test]
+    fn 制表符与反缩进() {
+        let mut d = doc("ab");
+        d.set_cursor(Cursor::new(0, 2), false);
+        d.insert_tab();
+        assert_eq!(d.line(0), "ab  ");
+        assert_eq!(d.cursor, Cursor::new(0, 4));
+
+        let mut d = doc("    ab");
+        d.set_cursor(Cursor::new(0, 6), false);
+        d.outdent();
+        assert_eq!(d.line(0), "ab");
+        assert_eq!(d.cursor, Cursor::new(0, 2));
+    }
+
+    #[test]
+    fn 光标移动与选词() {
+        let mut d = doc("foo bar_baz");
+        d.set_cursor(Cursor::new(0, 0), false);
+        d.move_right(false, true);
+        assert_eq!(d.cursor, Cursor::new(0, 3));
+        d.move_right(false, true);
+        assert_eq!(d.cursor, Cursor::new(0, 11));
+        d.move_left(false, true);
+        assert_eq!(d.cursor, Cursor::new(0, 4));
+        d.select_word_at(Cursor::new(0, 5));
+        assert_eq!(d.selected_text().unwrap(), "bar_baz");
+        d.select_all();
+        assert_eq!(d.selected_text().unwrap(), "foo bar_baz");
+        d.move_home(false, false);
+        assert_eq!(d.cursor, Cursor::new(0, 0));
+    }
+
+    #[test]
+    fn 宽字符显示宽度与列换算() {
+        let line = "a中b\tc";
+        let p = prefix_units(line, 4);
+        // a=1, 中=2 → 3, b=1 → 4, tab → 8, c → 9
+        assert_eq!(p, vec![0.0, 1.0, 3.0, 4.0, 8.0, 9.0]);
+        assert_eq!(col_at_units(&p, 0.2), 0);
+        assert_eq!(col_at_units(&p, 1.9), 1);
+        assert_eq!(col_at_units(&p, 5.9), 3);
+        assert_eq!(col_at_units(&p, 8.4), 4);
+    }
+
+    #[test]
+    fn 删除行与剪切() {
+        let mut d = doc("one\ntwo\nthree");
+        d.set_cursor(Cursor::new(1, 1), false);
+        d.delete_line();
+        assert_eq!(d.lines, vec!["one", "three"]);
+        assert_eq!(d.cursor, Cursor::new(1, 1));
+        d.select_all();
+        let cut = d.cut().unwrap();
+        assert_eq!(cut, "one\nthree");
+        assert_eq!(d.lines, vec![""]);
+        assert_eq!(d.cursor, Cursor::new(0, 0));
+    }
+
+    #[test]
+    fn 范围替换与整体替换行() {
+        let mut d = doc("hello world\nsecond line\n");
+        // 空替换文本等价于删除
+        assert!(d.replace_range(Cursor::new(0, 5), Cursor::new(0, 11), ""));
+        assert_eq!(d.line(0), "hello");
+        assert!(d.undo());
+        assert_eq!(d.line(0), "hello world");
+        // 普通替换
+        assert!(d.replace_range(Cursor::new(0, 6), Cursor::new(0, 11), "WenCode"));
+        assert_eq!(d.line(0), "hello WenCode");
+        assert_eq!(d.cursor, Cursor::new(0, 13));
+        assert!(d.modified);
+        // 空范围 + 空文本不产生修改
+        assert!(!d.replace_range(Cursor::new(0, 2), Cursor::new(0, 2), ""));
+        // 整体替换行只记一次撤销
+        let new_lines = vec!["a".to_string(), "b".to_string()];
+        assert!(d.replace_lines(new_lines.clone(), Cursor::new(0, 1), None));
+        assert_eq!(d.lines, new_lines);
+        assert!(d.undo());
+        assert_eq!(d.line(0), "hello WenCode");
+    }
+}

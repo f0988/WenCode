@@ -1,0 +1,13 @@
+[package]
+name = "webview-cef"
+description = "CEF 后端（预留）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+  async-trait.workspace = true
+  tracing.workspace = true
+  webview-core = { path = "../webview-core" }
+

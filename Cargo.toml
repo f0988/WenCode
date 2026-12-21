@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/webview-core",
+    "crates/webview-vscode",
+    "crates/webview-host",
+    "crates/webview-windows",
+    "crates/webview-linux",
+    "crates/webview-macos",
+    "crates/webview-cef",
+    "crates/wencode-ide-core",
+    "crates/wencode-ide",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.23"
+crossbeam-channel = "0.5"
+parking_lot = "0.13.0"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "io-std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+# 平台专属依赖
+webview2-com = "0.39"
+webview2-com-sys = "0.39"
+windows-core = "0.101.0"
+gtk = "0.19"
+glib = "0.22"
+gio = "0.22"
+webkit2gtk = "3.1"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-web-kit = "0.3"
+block2 = "0.6"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

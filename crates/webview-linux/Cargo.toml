@@ -1,0 +1,15 @@
+[package]
+name = "webview-linux"
+description = "WebKitGTK 后端"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+  async-trait.workspace = true
+  parking_lot.workspace = true
+  serde_json.workspace = true
+  tracing.workspace = true
+  webview-core = { path = "../webview-core" }
+
