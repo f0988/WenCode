@@ -157,15 +157,27 @@ await host.close();
   `visible = false`，由宿主 `didChangeViewState` 驱动。
 - 宿主拒绝 `webview/create` 时，面板/视图在本地会被标记为销毁并触发 `onDidDispose`。
 
+## 示例
+
+`examples/basic.js` 是一个最小端到端示例（创建面板、注入 `acquireVsCodeApi` 页面脚本、
+双向消息、`setState`）：
+
+```bash
+node examples/basic.js path/to/webview-host auto
+```
+
+示例运行 30 秒后自动销毁面板并关闭宿主进程。
+
 ## 运行测试
 
 依赖 Node.js ≥ 18：
 
 ```bash
-npm test            # node --test test/
+npm test
 ```
 
-若环境的沙箱禁止 `node --test` 启动子进程，可逐个文件运行：
+脚本会以独立进程依次运行 `test/` 下的测试文件，避免部分沙箱环境下
+`node --test test/` 启动子进程被拒绝的问题。也可逐个运行：
 
 ```bash
 node test/frame.test.js

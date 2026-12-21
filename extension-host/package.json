@@ -12,6 +12,6 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test test/"
+    "test": "node test/frame.test.js && node test/rpc.test.js && node test/host-client.test.js && node test/webview-api.test.js"
   }
 }
