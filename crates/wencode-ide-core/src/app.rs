@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use crate::commands::{filter_commands, fuzzy_match, menu_index, menus, CommandId, MenuEntry};
 use crate::document::{
-    char_to_byte, col_at_units, is_word_char, prefix_units, Cursor, Document, Language, Selection,
+    char_to_byte, col_at_units, is_word_char, prefix_units, Cursor, Document, Eol, Language,
+    Selection,
 };
 use crate::layout::*;
 use crate::syntax::HighlightCache;
@@ -104,6 +105,10 @@ pub enum PaletteMode {
     Commands,
     /// 文件名快速打开。
     Files,
+    /// 转到行 / 列（`:行[:列]`）。
+    GotoLine,
+    /// 更改语言模式。
+    Languages,
 }
 
 /// 鼠标按键。
@@ -167,6 +172,16 @@ pub enum Key {
     Letter(char),
     /// 反引号 / 波浪号键（`Ctrl+``）。
     Backquote,
+    /// 斜杠键（`Ctrl+/`）。
+    Slash,
+    /// 等号键（`Ctrl+=`）。
+    Equals,
+    /// 减号键（`Ctrl+-`）。
+    Minus,
+    /// 数字 0 键（`Ctrl+0`）。
+    Num0,
+    /// F5（启动调试）。
+    F5,
 }
 
 /// 光标形状。
@@ -578,6 +593,16 @@ pub struct EditorTab {
     pub scroll_x: f32,
 }
 
+/// 已关闭的编辑器快照（用于“重新打开已关闭的编辑器”）。
+pub struct ClosedTab {
+    /// 文档内容与状态。
+    pub doc: Document,
+    /// 关闭时的纵向滚动偏移。
+    pub scroll_y: f32,
+    /// 关闭时的横向滚动偏移。
+    pub scroll_x: f32,
+}
+
 /// 资源管理器状态。
 #[derive(Clone, Debug, Default)]
 pub struct ExplorerState {
@@ -695,6 +720,8 @@ pub struct PaletteItem {
     pub line: Option<usize>,
     /// 跳转列（0 起始）。
     pub col: Option<usize>,
+    /// 对应语言（更改语言模式）。
+    pub language: Option<Language>,
 }
 
 /// 命令面板状态。
@@ -880,6 +907,14 @@ pub struct IdeApp {
     pub metrics_ready: bool,
     /// 最近鼠标位置。
     pub cursor_pos: (f32, f32),
+    /// 编辑器字体缩放倍率。
+    pub zoom: f32,
+    /// 最近关闭的编辑器（后进先出，用于重新打开）。
+    pub closed_tabs: Vec<ClosedTab>,
+    /// 是否处于 Ctrl+K 和弦等待第二键状态。
+    pub chord_k: bool,
+    base_char_width: f32,
+    base_line_height: f32,
     untitled_counter: u32,
 }
 
@@ -923,6 +958,11 @@ impl IdeApp {
             line_height: EDITOR_LINE_HEIGHT,
             metrics_ready: false,
             cursor_pos: (0.0, 0.0),
+            zoom: 1.0,
+            closed_tabs: Vec::new(),
+            chord_k: false,
+            base_char_width: 8.0,
+            base_line_height: EDITOR_LINE_HEIGHT,
             untitled_counter: 0,
         };
         app.log("WenCode 主界面已启动（原生跨平台 IDE 外壳）".to_string());
@@ -933,12 +973,29 @@ impl IdeApp {
     /// 写入渲染层测量的字体度量（等宽字符宽度与行高）。
     pub fn set_metrics(&mut self, char_width: f32, line_height: f32) {
         if char_width.is_finite() && (2.0..64.0).contains(&char_width) {
-            self.char_width = char_width;
+            self.base_char_width = char_width;
         }
         if line_height.is_finite() && (6.0..128.0).contains(&line_height) {
-            self.line_height = line_height;
+            self.base_line_height = line_height;
         }
         self.metrics_ready = true;
+        self.apply_zoom();
+    }
+
+    /// 当前编辑器字号（已应用缩放）。
+    pub fn editor_font_size(&self) -> f32 {
+        EDITOR_FONT_SIZE * self.zoom
+    }
+
+    /// 缩放编辑器字体（`delta` 为倍率增量）。
+    pub fn zoom_editor(&mut self, delta: f32) {
+        self.zoom = (self.zoom + delta).clamp(0.6, 2.4);
+        self.apply_zoom();
+    }
+
+    fn apply_zoom(&mut self) {
+        self.char_width = self.base_char_width * self.zoom;
+        self.line_height = self.base_line_height * self.zoom;
         self.relayout();
         self.clamp_scrolls();
     }
@@ -1673,6 +1730,7 @@ impl IdeApp {
                 clicks,
             } => {
                 self.cursor_pos = (x, y);
+                self.chord_k = false;
                 self.reset_blink();
                 effects.extend(self.handle_mouse_down(x, y, button, modifiers, clicks));
             }
@@ -1693,7 +1751,7 @@ impl IdeApp {
                 effects.extend(self.handle_key(key, modifiers));
             }
             InputEvent::Text(text) => {
-                self.handle_text(&text);
+                effects.extend(self.handle_text(&text));
             }
             InputEvent::Paste(text) => {
                 self.handle_paste(&text);
@@ -2139,6 +2197,9 @@ impl IdeApp {
                     self.sidebar_visible = true;
                     self.sidebar_view = SidebarView::SourceControl;
                 }
+                StatusItem::Cursor => self.open_palette(PaletteMode::GotoLine),
+                StatusItem::Language => self.open_palette(PaletteMode::Languages),
+                StatusItem::Eol => effects.extend(self.execute_command(CommandId::ToggleEol)),
                 _ => {}
             },
             Hit::PaletteInput | Hit::PaletteItem { .. } => {}
@@ -2199,9 +2260,36 @@ impl IdeApp {
             self.menu_open = None;
             return effects;
         }
+        if self.chord_k {
+            self.chord_k = false;
+            if let Key::Letter(ch) = key {
+                match ch.to_ascii_uppercase() {
+                    'S' => return self.execute_command(CommandId::SaveAll),
+                    'W' => return self.execute_command(CommandId::CloseAllEditors),
+                    'U' => return self.execute_command(CommandId::CloseSavedEditors),
+                    'O' => return self.execute_command(CommandId::OpenFolder),
+                    _ => {}
+                }
+            }
+            return effects;
+        }
 
         // 全局快捷键
         if modifiers.ctrl || modifiers.alt {
+            if modifiers.alt && !modifiers.ctrl {
+                if modifiers.shift && key == Key::Down {
+                    return self.execute_command(CommandId::DuplicateLine);
+                }
+                match key {
+                    Key::Up if !modifiers.shift => {
+                        return self.execute_command(CommandId::MoveLineUp);
+                    }
+                    Key::Down if !modifiers.shift => {
+                        return self.execute_command(CommandId::MoveLineDown);
+                    }
+                    _ => {}
+                }
+            }
             if modifiers.ctrl && key == Key::Tab {
                 self.cycle_tab(if modifiers.shift { -1 } else { 1 });
                 return effects;
@@ -2243,6 +2331,15 @@ impl IdeApp {
                         ('C', false) => return self.execute_command(CommandId::Copy),
                         ('X', false) => return self.execute_command(CommandId::Cut),
                         ('K', true) => return self.execute_command(CommandId::DeleteLine),
+                        ('K', false) => {
+                            self.chord_k = true;
+                            return effects;
+                        }
+                        ('G', false) => {
+                            self.open_palette(PaletteMode::GotoLine);
+                            return effects;
+                        }
+                        ('T', true) => return self.execute_command(CommandId::ReopenClosedEditor),
                         ('E', true) => return self.execute_command(CommandId::FocusExplorer),
                         ('F', true) => return self.execute_command(CommandId::FocusSearch),
                         ('G', true) => return self.execute_command(CommandId::FocusSourceControl),
@@ -2255,6 +2352,17 @@ impl IdeApp {
             }
             if key == Key::Backquote && modifiers.ctrl {
                 return self.execute_command(CommandId::ToggleTerminal);
+            }
+            if modifiers.ctrl && !modifiers.alt {
+                match key {
+                    Key::Slash if !modifiers.shift => {
+                        return self.execute_command(CommandId::ToggleLineComment);
+                    }
+                    Key::Equals => return self.execute_command(CommandId::ZoomIn),
+                    Key::Minus => return self.execute_command(CommandId::ZoomOut),
+                    Key::Num0 => return self.execute_command(CommandId::ZoomReset),
+                    _ => {}
+                }
             }
         }
         if key == Key::F1 {
@@ -2269,6 +2377,9 @@ impl IdeApp {
         }
         if key == Key::F11 {
             return self.execute_command(CommandId::ToggleFullScreen);
+        }
+        if key == Key::F5 {
+            return self.execute_command(CommandId::StartDebug);
         }
         if key == Key::Escape {
             if self.find.open {
@@ -2405,20 +2516,32 @@ impl IdeApp {
         effects
     }
 
-    fn handle_text(&mut self, text: &str) {
+    fn handle_text(&mut self, text: &str) -> Vec<Effect> {
+        let effects = Vec::new();
         if self.about_visible || self.confirm.is_some() || self.menu_open.is_some() {
-            return;
+            return effects;
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         if clean.is_empty() {
-            return;
+            return effects;
+        }
+        if self.chord_k {
+            self.chord_k = false;
+            let lower = clean.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "s" => return self.execute_command(CommandId::SaveAll),
+                "w" => return self.execute_command(CommandId::CloseAllEditors),
+                "u" => return self.execute_command(CommandId::CloseSavedEditors),
+                "o" => return self.execute_command(CommandId::OpenFolder),
+                _ => return effects,
+            }
         }
         if self.palette.is_some() {
             if let Some(p) = self.palette.as_mut() {
                 p.query.push_str(&clean);
             }
             self.refresh_palette();
-            return;
+            return effects;
         }
         if self.find.open && self.find.focus != FindFocus::None {
             match self.find.focus {
@@ -2433,12 +2556,12 @@ impl IdeApp {
                 FindFocus::None => {}
             }
             self.reset_blink();
-            return;
+            return effects;
         }
         if self.search.focused && self.sidebar_visible && self.sidebar_view == SidebarView::Search {
             self.search.query.push_str(&clean);
             self.run_search();
-            return;
+            return effects;
         }
         if let Some(idx) = self.active_tab {
             if !self.tabs[idx].doc.read_only {
@@ -2446,6 +2569,7 @@ impl IdeApp {
                 self.after_edit(idx);
             }
         }
+        effects
     }
 
     fn handle_paste(&mut self, text: &str) {
@@ -2665,6 +2789,126 @@ impl IdeApp {
             CommandId::ShowWelcome => {
                 self.active_tab = None;
                 self.close_find();
+            }
+            CommandId::SaveAll => {
+                let mut untitled: Option<usize> = None;
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].doc.path.is_some() {
+                        effects.extend(self.save_tab(i));
+                    } else if untitled.is_none() {
+                        untitled = Some(i);
+                    }
+                }
+                match untitled {
+                    Some(i) => {
+                        self.active_tab = Some(i);
+                        effects.extend(self.save_tab(i));
+                    }
+                    None => self.toast_info("已保存所有文件"),
+                }
+            }
+            CommandId::ReopenClosedEditor => {
+                if let Some(closed) = self.closed_tabs.pop() {
+                    let highlight = HighlightCache::new(closed.doc.language, &closed.doc.lines);
+                    self.tabs.push(EditorTab {
+                        doc: closed.doc,
+                        highlight,
+                        scroll_y: closed.scroll_y,
+                        scroll_x: closed.scroll_x,
+                    });
+                    self.active_tab = Some(self.tabs.len() - 1);
+                    self.search.focused = false;
+                    let title = self.tabs[self.tabs.len() - 1].doc.title.clone();
+                    self.log(format!("已重新打开：{title}"));
+                }
+            }
+            CommandId::CloseOtherEditors => {
+                let mut i = self.tabs.len();
+                while i > 0 {
+                    i -= 1;
+                    if Some(i) != self.active_tab && !self.is_tab_dirty(i) {
+                        self.close_tab_inner(i);
+                    }
+                }
+                let kept_dirty = (0..self.tabs.len())
+                    .any(|i| Some(i) != self.active_tab && self.is_tab_dirty(i));
+                if kept_dirty {
+                    self.toast_info("已保留有未保存更改的编辑器");
+                }
+            }
+            CommandId::CloseAllEditors => {
+                let mut i = self.tabs.len();
+                while i > 0 {
+                    i -= 1;
+                    if !self.is_tab_dirty(i) {
+                        self.close_tab_inner(i);
+                    }
+                }
+                if !self.tabs.is_empty() {
+                    self.toast_info("已保留有未保存更改的编辑器");
+                }
+            }
+            CommandId::CloseSavedEditors => {
+                let mut i = self.tabs.len();
+                while i > 0 {
+                    i -= 1;
+                    if !self.is_tab_dirty(i) {
+                        self.close_tab_inner(i);
+                    }
+                }
+            }
+            CommandId::GotoLine => self.open_palette(PaletteMode::GotoLine),
+            CommandId::ChangeLanguage => self.open_palette(PaletteMode::Languages),
+            CommandId::ToggleLineComment => {
+                if let Some(idx) = self.active_tab {
+                    if self.tabs[idx].doc.toggle_line_comment() {
+                        self.after_edit(idx);
+                    }
+                }
+            }
+            CommandId::DuplicateLine => {
+                if let Some(idx) = self.active_tab {
+                    if self.tabs[idx].doc.duplicate_lines() {
+                        self.after_edit(idx);
+                    }
+                }
+            }
+            CommandId::MoveLineUp => {
+                if let Some(idx) = self.active_tab {
+                    if self.tabs[idx].doc.move_lines(-1) {
+                        self.after_edit(idx);
+                    }
+                }
+            }
+            CommandId::MoveLineDown => {
+                if let Some(idx) = self.active_tab {
+                    if self.tabs[idx].doc.move_lines(1) {
+                        self.after_edit(idx);
+                    }
+                }
+            }
+            CommandId::ZoomIn => self.zoom_editor(0.1),
+            CommandId::ZoomOut => self.zoom_editor(-0.1),
+            CommandId::ZoomReset => {
+                self.zoom = 1.0;
+                self.apply_zoom();
+            }
+            CommandId::ToggleEol => {
+                if let Some(idx) = self.active_tab {
+                    let eol = match self.tabs[idx].doc.eol {
+                        Eol::Lf => Eol::CrLf,
+                        Eol::CrLf => Eol::Lf,
+                    };
+                    self.tabs[idx].doc.eol = eol;
+                    self.tabs[idx].doc.modified = true;
+                    self.log(format!(
+                        "已将行尾序列切换为 {}",
+                        match eol {
+                            Eol::Lf => "LF",
+                            Eol::CrLf => "CRLF",
+                        }
+                    ));
+                }
             }
         }
         effects
@@ -2905,6 +3149,20 @@ impl IdeApp {
             .unwrap_or(false)
     }
 
+    fn set_tab_language(&mut self, idx: usize, language: Language) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let tab = &mut self.tabs[idx];
+        tab.doc.language = language;
+        tab.highlight = HighlightCache::new(language, &tab.doc.lines);
+        let title = tab.doc.title.clone();
+        self.log(format!(
+            "已更改语言模式：{title} → {}",
+            language.display_name()
+        ));
+    }
+
     /// 关闭标签：有未保存修改时弹出确认对话框。
     pub fn close_tab(&mut self, index: usize) -> Vec<Effect> {
         if index >= self.tabs.len() {
@@ -2927,7 +3185,15 @@ impl IdeApp {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        self.closed_tabs.push(ClosedTab {
+            doc: tab.doc,
+            scroll_y: tab.scroll_y,
+            scroll_x: tab.scroll_x,
+        });
+        if self.closed_tabs.len() > 20 {
+            self.closed_tabs.remove(0);
+        }
         if self.tabs.is_empty() {
             self.active_tab = None;
         } else {
@@ -3165,6 +3431,7 @@ impl IdeApp {
     // ------------------------------------------------------------ 命令面板
 
     fn open_palette(&mut self, mode: PaletteMode) {
+        self.chord_k = false;
         self.menu_open = None;
         self.about_visible = false;
         self.search.focused = false;
@@ -3210,6 +3477,7 @@ impl IdeApp {
                     path: None,
                     line: None,
                     col: None,
+                    language: None,
                 })
                 .collect(),
             PaletteMode::Files => {
@@ -3267,7 +3535,53 @@ impl IdeApp {
                             path: Some(path.clone()),
                             line: None,
                             col: None,
+                            language: None,
                         }
+                    })
+                    .collect()
+            }
+            PaletteMode::GotoLine => {
+                let trimmed = query.trim();
+                let label = match parse_goto(trimmed) {
+                    Some((line, col)) => format!("转到第 {line} 行，第 {col} 列"),
+                    None if trimmed.is_empty() => "输入行号或 行:列，按 Enter 跳转".to_string(),
+                    None => "无法识别，请输入例如 12 或 12:5".to_string(),
+                };
+                vec![PaletteItem {
+                    label,
+                    detail: String::new(),
+                    keybinding: None,
+                    command: None,
+                    path: None,
+                    line: None,
+                    col: None,
+                    language: None,
+                }]
+            }
+            PaletteMode::Languages => {
+                let trimmed = query.trim();
+                let mut langs: Vec<Language> = Language::ALL.to_vec();
+                if !trimmed.is_empty() {
+                    let mut scored: Vec<(i32, Language)> = langs
+                        .iter()
+                        .filter_map(|lang| {
+                            fuzzy_match(trimmed, lang.display_name()).map(|score| (score, *lang))
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.0.cmp(&a.0));
+                    langs = scored.into_iter().map(|(_, lang)| lang).collect();
+                }
+                langs
+                    .into_iter()
+                    .map(|lang| PaletteItem {
+                        label: lang.display_name().to_string(),
+                        detail: String::new(),
+                        keybinding: None,
+                        command: None,
+                        path: None,
+                        line: None,
+                        col: None,
+                        language: Some(lang),
                     })
                     .collect()
             }
@@ -3310,9 +3624,24 @@ impl IdeApp {
         let Some(p) = self.palette.take() else {
             return Vec::new();
         };
+        if p.mode == PaletteMode::GotoLine {
+            if let Some((line, col)) = parse_goto(&p.query) {
+                if let Some(idx) = self.active_tab {
+                    self.jump_to(idx, Some(line - 1), Some(col - 1));
+                    self.reset_blink();
+                }
+            }
+            return Vec::new();
+        }
         let Some(item) = p.items.get(p.selected).cloned() else {
             return Vec::new();
         };
+        if let Some(lang) = item.language {
+            if let Some(idx) = self.active_tab {
+                self.set_tab_language(idx, lang);
+            }
+            return Vec::new();
+        }
         if let Some(cmd) = item.command {
             return self.execute_command(cmd);
         }
@@ -3363,6 +3692,24 @@ impl IdeApp {
 /// 单字符小写映射（保持字符数不变，便于按字符列对齐匹配）。
 fn lower_char(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
+}
+
+/// 解析“行”或“行:列”（1 起始），返回 `(行, 列)`；非法时返回 `None`。
+fn parse_goto(query: &str) -> Option<(usize, usize)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, ':');
+    let line: usize = parts.next()?.trim().parse().ok()?;
+    let col: usize = match parts.next() {
+        Some(s) if !s.trim().is_empty() => s.trim().parse().ok()?,
+        _ => 1,
+    };
+    if line == 0 || col == 0 {
+        return None;
+    }
+    Some((line, col))
 }
 
 /// 判断 `chars[start..end]` 是否满足全词匹配（两侧均不是单词字符）。
@@ -3814,5 +4161,57 @@ mod tests {
         doc.cursor = Cursor::new(0, 5);
         key(&mut app, Key::Letter('F'), true, false);
         assert_eq!(app.find.query, "alpha");
+    }
+
+    #[test]
+    fn 缩放跳转解析与重新打开编辑器() {
+        let mut app = app();
+        key(&mut app, Key::Equals, true, false);
+        assert!((app.zoom - 1.1).abs() < 1e-6);
+        key(&mut app, Key::Minus, true, false);
+        assert!((app.zoom - 1.0).abs() < 1e-6);
+        key(&mut app, Key::Equals, true, false);
+        key(&mut app, Key::Num0, true, false);
+        assert!((app.zoom - 1.0).abs() < 1e-6);
+        assert_eq!(parse_goto("12"), Some((12, 1)));
+        assert_eq!(parse_goto("3:7"), Some((3, 7)));
+        assert_eq!(parse_goto("0"), None);
+        assert_eq!(parse_goto("x"), None);
+
+        key(&mut app, Key::Letter('N'), true, false);
+        assert_eq!(app.tabs.len(), 1);
+        key(&mut app, Key::Letter('W'), true, false);
+        assert!(app.tabs.is_empty());
+        key(&mut app, Key::Letter('T'), true, true);
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    #[test]
+    fn 跳转面板语言模式与行操作命令() {
+        let mut app = app();
+        key(&mut app, Key::Letter('N'), true, false);
+        app.handle(InputEvent::Text("alpha".into()));
+        key(&mut app, Key::Enter, false, false);
+        app.handle(InputEvent::Text("beta".into()));
+
+        key(&mut app, Key::Letter('G'), true, false);
+        assert_eq!(
+            app.palette.as_ref().map(|p| p.mode),
+            Some(PaletteMode::GotoLine)
+        );
+        app.handle(InputEvent::Text("2".into()));
+        key(&mut app, Key::Enter, false, false);
+        assert_eq!(app.tabs[0].doc.cursor.line, 1);
+
+        app.set_tab_language(0, Language::Rust);
+        app.execute_command(CommandId::ToggleLineComment);
+        assert_eq!(app.tabs[0].doc.line(1), "// beta");
+
+        let before = app.tabs[0].doc.lines.len();
+        app.execute_command(CommandId::DuplicateLine);
+        assert_eq!(app.tabs[0].doc.lines.len(), before + 1);
+
+        app.execute_command(CommandId::ToggleEol);
+        assert_eq!(app.tabs[0].doc.eol, Eol::CrLf);
     }
 }

@@ -63,6 +63,36 @@ pub enum CommandId {
     About,
     /// 显示欢迎页。
     ShowWelcome,
+    /// 全部保存。
+    SaveAll,
+    /// 重新打开关闭的编辑器。
+    ReopenClosedEditor,
+    /// 关闭其他编辑器。
+    CloseOtherEditors,
+    /// 关闭全部编辑器。
+    CloseAllEditors,
+    /// 关闭已保存的编辑器。
+    CloseSavedEditors,
+    /// 转到指定行 / 列。
+    GotoLine,
+    /// 更改语言模式。
+    ChangeLanguage,
+    /// 切换行注释。
+    ToggleLineComment,
+    /// 向下复制行。
+    DuplicateLine,
+    /// 上移行。
+    MoveLineUp,
+    /// 下移行。
+    MoveLineDown,
+    /// 放大编辑器字体。
+    ZoomIn,
+    /// 缩小编辑器字体。
+    ZoomOut,
+    /// 重置编辑器字体缩放。
+    ZoomReset,
+    /// 切换行尾序列（LF / CRLF）。
+    ToggleEol,
 }
 
 /// 命令定义。
@@ -228,6 +258,81 @@ pub const COMMANDS: &[CommandDef] = &[
         title: "帮助: 关于 WenCode",
         keybinding: "",
     },
+    CommandDef {
+        id: CommandId::SaveAll,
+        title: "文件: 全部保存",
+        keybinding: "Ctrl+K S",
+    },
+    CommandDef {
+        id: CommandId::ReopenClosedEditor,
+        title: "查看: 重新打开已关闭的编辑器",
+        keybinding: "Ctrl+Shift+T",
+    },
+    CommandDef {
+        id: CommandId::CloseOtherEditors,
+        title: "查看: 关闭其他编辑器",
+        keybinding: "",
+    },
+    CommandDef {
+        id: CommandId::CloseAllEditors,
+        title: "查看: 关闭所有编辑器",
+        keybinding: "Ctrl+K W",
+    },
+    CommandDef {
+        id: CommandId::CloseSavedEditors,
+        title: "查看: 关闭已保存的编辑器",
+        keybinding: "Ctrl+K U",
+    },
+    CommandDef {
+        id: CommandId::GotoLine,
+        title: "转到: 转到行/列...",
+        keybinding: "Ctrl+G",
+    },
+    CommandDef {
+        id: CommandId::ChangeLanguage,
+        title: "查看: 更改语言模式",
+        keybinding: "",
+    },
+    CommandDef {
+        id: CommandId::ToggleLineComment,
+        title: "编辑: 切换行注释",
+        keybinding: "Ctrl+/",
+    },
+    CommandDef {
+        id: CommandId::DuplicateLine,
+        title: "编辑: 向下复制行",
+        keybinding: "Shift+Alt+Down",
+    },
+    CommandDef {
+        id: CommandId::MoveLineUp,
+        title: "编辑: 上移行",
+        keybinding: "Alt+Up",
+    },
+    CommandDef {
+        id: CommandId::MoveLineDown,
+        title: "编辑: 下移行",
+        keybinding: "Alt+Down",
+    },
+    CommandDef {
+        id: CommandId::ZoomIn,
+        title: "查看: 放大编辑器字体",
+        keybinding: "Ctrl+=",
+    },
+    CommandDef {
+        id: CommandId::ZoomOut,
+        title: "查看: 缩小编辑器字体",
+        keybinding: "Ctrl+-",
+    },
+    CommandDef {
+        id: CommandId::ZoomReset,
+        title: "查看: 重置编辑器字体缩放",
+        keybinding: "Ctrl+0",
+    },
+    CommandDef {
+        id: CommandId::ToggleEol,
+        title: "文件: 切换行尾序列",
+        keybinding: "",
+    },
 ];
 
 /// 按 ID 查命令定义。
@@ -283,8 +388,15 @@ pub fn menus() -> Vec<MenuDef> {
                 MenuEntry::Separator,
                 item("保存", CommandId::Save, "Ctrl+S"),
                 item("另存为...", CommandId::SaveAs, "Ctrl+Shift+S"),
+                item("全部保存", CommandId::SaveAll, "Ctrl+K S"),
                 MenuEntry::Separator,
                 item("关闭编辑器", CommandId::CloseTab, "Ctrl+W"),
+                item("关闭其他编辑器", CommandId::CloseOtherEditors, ""),
+                item("关闭所有编辑器", CommandId::CloseAllEditors, "Ctrl+K W"),
+                item("关闭已保存的编辑器", CommandId::CloseSavedEditors, "Ctrl+K U"),
+                item("重新打开已关闭的编辑器", CommandId::ReopenClosedEditor, "Ctrl+Shift+T"),
+                MenuEntry::Separator,
+                item("切换行尾序列", CommandId::ToggleEol, ""),
                 MenuEntry::Separator,
                 item("退出", CommandId::Quit, "Alt+F4"),
             ],
@@ -301,6 +413,10 @@ pub fn menus() -> Vec<MenuDef> {
                 MenuEntry::Separator,
                 item("全选", CommandId::SelectAll, "Ctrl+A"),
                 item("删除行", CommandId::DeleteLine, "Ctrl+Shift+K"),
+                item("切换行注释", CommandId::ToggleLineComment, "Ctrl+/"),
+                item("向下复制行", CommandId::DuplicateLine, "Shift+Alt+Down"),
+                item("上移行", CommandId::MoveLineUp, "Alt+Up"),
+                item("下移行", CommandId::MoveLineDown, "Alt+Down"),
                 MenuEntry::Separator,
                 item("查找", CommandId::Find, "Ctrl+F"),
                 item("替换", CommandId::Replace, "Ctrl+H"),
@@ -330,12 +446,19 @@ pub fn menus() -> Vec<MenuDef> {
                 item("切换终端", CommandId::ToggleTerminal, "Ctrl+`"),
                 MenuEntry::Separator,
                 item("全屏", CommandId::ToggleFullScreen, "F11"),
+                MenuEntry::Separator,
+                item("更改语言模式", CommandId::ChangeLanguage, ""),
+                item("放大编辑器字体", CommandId::ZoomIn, "Ctrl+="),
+                item("缩小编辑器字体", CommandId::ZoomOut, "Ctrl+-"),
+                item("重置编辑器字体缩放", CommandId::ZoomReset, "Ctrl+0"),
             ],
         },
         MenuDef {
             title: "转到",
             entries: vec![
                 item("转到文件...", CommandId::ShowFiles, "Ctrl+P"),
+                item("转到行/列...", CommandId::GotoLine, "Ctrl+G"),
+                item("更改语言模式", CommandId::ChangeLanguage, ""),
                 MenuEntry::Separator,
                 item("欢迎", CommandId::ShowWelcome, ""),
             ],

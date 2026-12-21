@@ -1536,12 +1536,22 @@ fn draw_editor_content(painter: &Painter, app: &IdeApp) {
             pos(ed.x + geo.gutter_w - 14.0, y + geo.line_height / 2.0),
             Align2::RIGHT_CENTER,
             format!("{}", line_idx + 1),
-            font_mono(EDITOR_FONT_SIZE),
+            font_mono(app.editor_font_size()),
             col(ln_color),
         );
 
         // 文本
-        draw_editor_line(painter, &clip, &geo, tab, line_idx, y, line_text, &prefix);
+        draw_editor_line(
+            painter,
+            &clip,
+            &geo,
+            tab,
+            line_idx,
+            y,
+            line_text,
+            &prefix,
+            app.editor_font_size(),
+        );
 
         // 光标
         if caret > 0.001 && line_idx == tab.doc.cursor.line {
@@ -1601,6 +1611,7 @@ fn draw_editor_line(
     y: f32,
     line_text: &str,
     prefix: &[f32],
+    font_size: f32,
 ) {
     let chars: Vec<char> = line_text.chars().collect();
     let n = chars.len();
@@ -1622,7 +1633,7 @@ fn draw_editor_line(
         return;
     }
     let base_color = col(EDITOR_FG);
-    let font = font_mono(EDITOR_FONT_SIZE);
+    let font = font_mono(font_size);
     let tokens = tab.highlight.tokens(line_idx);
     let mut cursor = 0usize;
     for tok in tokens {
@@ -2287,11 +2298,17 @@ fn draw_palette(painter: &Painter, app: &IdeApp, p: &PaletteState, appear: f32) 
     );
     let cy = input.y + input.h / 2.0;
     let mut text_x = input.x + 12.0;
-    if p.mode == PaletteMode::Commands {
+    let prefix = match p.mode {
+        PaletteMode::Commands => ">",
+        PaletteMode::GotoLine => ":",
+        PaletteMode::Languages => "A",
+        PaletteMode::Files => "",
+    };
+    if !prefix.is_empty() {
         painter.text(
             pos(text_x, cy),
             Align2::LEFT_CENTER,
-            ">",
+            prefix,
             font_ui(14.0),
             col(PALETTE_DETAIL_FG),
         );
@@ -2307,10 +2324,11 @@ fn draw_palette(painter: &Painter, app: &IdeApp, p: &PaletteState, appear: f32) 
         text_x += 14.0;
     }
     if p.query.is_empty() {
-        let placeholder = if p.mode == PaletteMode::Commands {
-            "输入命令名称进行搜索"
-        } else {
-            "按文件名搜索"
+        let placeholder = match p.mode {
+            PaletteMode::Commands => "输入命令名称进行搜索",
+            PaletteMode::Files => "按文件名搜索",
+            PaletteMode::GotoLine => "输入行号或 行:列，按 Enter 跳转",
+            PaletteMode::Languages => "选择语言模式（按 Enter 应用）",
         };
         painter.text(
             pos(text_x, cy),
@@ -2359,7 +2377,7 @@ fn draw_palette(painter: &Painter, app: &IdeApp, p: &PaletteState, appear: f32) 
         fill_t(painter, r, PALETTE_SELECTION, sel_t);
         fill_t(painter, r, LIST_HOVER, h * (1.0 - sel_t));
         let mut x = r.x + 12.0;
-        if p.mode == PaletteMode::Files {
+        if p.mode == PaletteMode::Files || p.mode == PaletteMode::Languages {
             draw_file_icon(
                 painter,
                 item.path.as_deref(),

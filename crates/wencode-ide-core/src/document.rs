@@ -135,6 +135,50 @@ impl Language {
             Language::Xml => Some("xml"),
         }
     }
+
+    /// 全部语言（“更改语言模式”面板顺序）。
+    pub const ALL: [Language; 16] = [
+        Language::PlainText,
+        Language::Rust,
+        Language::JavaScript,
+        Language::TypeScript,
+        Language::Json,
+        Language::Html,
+        Language::Css,
+        Language::Scss,
+        Language::Markdown,
+        Language::Toml,
+        Language::Python,
+        Language::C,
+        Language::Cpp,
+        Language::Shell,
+        Language::Yaml,
+        Language::Xml,
+    ];
+
+    /// 行注释标记：`(起始标记, 结束标记)`；结束标记为 `None` 表示单行注释。
+    fn comment_tokens(self) -> Option<(&'static str, Option<&'static str>)> {
+        match self {
+            Language::PlainText => None,
+            Language::Rust
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Json
+            | Language::C
+            | Language::Cpp
+            | Language::Scss => Some(("//", None)),
+            Language::Python | Language::Shell | Language::Yaml | Language::Toml => {
+                Some(("#", None))
+            }
+            Language::Html | Language::Xml | Language::Markdown => Some(("<!--", Some("-->"))),
+            Language::Css => Some(("/*", Some("*/"))),
+        }
+    }
+}
+
+/// 行首空白（空格与制表符）的字节长度。
+fn leading_ws_bytes(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
 }
 
 /// 行尾序列。
@@ -896,6 +940,214 @@ impl Document {
         self.modified = true;
     }
 
+    /// 行操作涉及的行范围（选区或光标所在行；选区结束于下一行行首时不包含该行）。
+    fn target_line_range(&self) -> (usize, usize) {
+        match self.selection_range() {
+            Some((start, end)) => {
+                let mut last = end.line;
+                if end.col == 0 && end.line > start.line {
+                    last -= 1;
+                }
+                let last = last.min(self.lines.len().saturating_sub(1));
+                (start.line.min(last), last)
+            }
+            None => (self.cursor.line, self.cursor.line),
+        }
+    }
+
+    /// 切换行注释（支持 `//`、`#` 行注释与 `<!-- -->`、`/* */` 块注释）。
+    /// 返回是否修改了文档。
+    pub fn toggle_line_comment(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some((start_token, end_token)) = self.language.comment_tokens() else {
+            return false;
+        };
+        let (first, last) = self.target_line_range();
+        if first > last || last >= self.lines.len() {
+            return false;
+        }
+        let non_empty: Vec<usize> = (first..=last)
+            .filter(|&i| !self.lines[i].trim().is_empty())
+            .collect();
+        self.push_undo();
+        match end_token {
+            None => {
+                let all_commented = !non_empty.is_empty()
+                    && non_empty.iter().all(|&i| {
+                        let ws = leading_ws_bytes(&self.lines[i]);
+                        self.lines[i][ws..].starts_with(start_token)
+                    });
+                for i in first..=last {
+                    if self.lines[i].trim().is_empty() {
+                        continue;
+                    }
+                    let ws = leading_ws_bytes(&self.lines[i]);
+                    if all_commented {
+                        let rest = &self.lines[i][ws..];
+                        let after = &rest[start_token.len()..];
+                        let skip = usize::from(after.starts_with(' '));
+                        let line = format!("{}{}", &self.lines[i][..ws], &after[skip..]);
+                        self.lines[i] = line;
+                    } else {
+                        let line = format!(
+                            "{}{} {}",
+                            &self.lines[i][..ws],
+                            start_token,
+                            &self.lines[i][ws..]
+                        );
+                        self.lines[i] = line;
+                    }
+                }
+            }
+            Some(end_token) => {
+                if non_empty.is_empty() {
+                    return false;
+                }
+                let first_line = non_empty[0];
+                let last_line = *non_empty.last().unwrap();
+                let fws = leading_ws_bytes(&self.lines[first_line]);
+                let lend = self.lines[last_line].trim_end().len();
+                let all_wrapped = self.lines[first_line][fws..].starts_with(start_token)
+                    && self.lines[last_line][..lend].ends_with(end_token);
+                if all_wrapped {
+                    {
+                        let line = &self.lines[first_line];
+                        let ws = leading_ws_bytes(line);
+                        let after = &line[ws + start_token.len()..];
+                        let skip = usize::from(after.starts_with(' '));
+                        self.lines[first_line] = format!("{}{}", &line[..ws], &after[skip..]);
+                    }
+                    {
+                        let line = &self.lines[last_line];
+                        let end_byte = line.trim_end().len();
+                        let before = &line[..end_byte];
+                        let body = before.strip_suffix(end_token).unwrap_or(before);
+                        let body = body.strip_suffix(' ').unwrap_or(body);
+                        self.lines[last_line] = format!("{}{}", body, &line[end_byte..]);
+                    }
+                } else {
+                    {
+                        let line = &self.lines[first_line];
+                        let ws = leading_ws_bytes(line);
+                        self.lines[first_line] =
+                            format!("{}{} {}", &line[..ws], start_token, &line[ws..]);
+                    }
+                    {
+                        let line = &self.lines[last_line];
+                        let end_byte = line.trim_end().len();
+                        self.lines[last_line] =
+                            format!("{} {}{}", &line[..end_byte], end_token, &line[end_byte..]);
+                    }
+                }
+            }
+        }
+        self.cursor = self.clamp_pos(self.cursor);
+        if let Some(sel) = self.selection {
+            let anchor = self.clamp_pos(sel.anchor);
+            let head = self.clamp_pos(sel.head);
+            self.selection = if anchor == head {
+                None
+            } else {
+                Some(Selection::new(anchor, head))
+            };
+        }
+        self.modified = true;
+        true
+    }
+
+    /// 向下复制当前行或所选多行，光标跟随到复制出的内容。
+    /// 返回是否修改了文档。
+    pub fn duplicate_lines(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let (first, last) = self.target_line_range();
+        if first > last || last >= self.lines.len() {
+            return false;
+        }
+        self.push_undo();
+        let block: Vec<String> = self.lines[first..=last].to_vec();
+        let count = block.len();
+        self.lines.splice(last + 1..last + 1, block);
+        if let Some(sel) = self.selection {
+            let anchor = Cursor::new(sel.anchor.line + count, sel.anchor.col);
+            let head = Cursor::new(sel.head.line + count, sel.head.col);
+            self.selection = Some(Selection::new(anchor, head));
+        }
+        self.cursor = Cursor::new(self.cursor.line + count, self.cursor.col);
+        self.cursor = self.clamp_pos(self.cursor);
+        self.modified = true;
+        true
+    }
+
+    /// 上移（`dir < 0`）或下移（`dir > 0`）当前行或所选多行。
+    /// 返回是否修改了文档。
+    pub fn move_lines(&mut self, dir: i32) -> bool {
+        if self.read_only || dir == 0 {
+            return false;
+        }
+        let (first, last) = self.target_line_range();
+        if first > last || last >= self.lines.len() {
+            return false;
+        }
+        if dir < 0 {
+            if first == 0 {
+                return false;
+            }
+            self.push_undo();
+            let block: Vec<String> = self.lines.drain(first..=last).collect();
+            self.lines.splice(first - 1..first - 1, block);
+            self.shift_lines(first, last, -1);
+        } else {
+            if last + 1 >= self.lines.len() {
+                return false;
+            }
+            self.push_undo();
+            let block: Vec<String> = self.lines.drain(first..=last).collect();
+            self.lines.splice(first + 1..first + 1, block);
+            self.shift_lines(first, last, 1);
+        }
+        self.cursor = self.clamp_pos(self.cursor);
+        if let Some(sel) = self.selection {
+            let anchor = self.clamp_pos(sel.anchor);
+            let head = self.clamp_pos(sel.head);
+            self.selection = if anchor == head {
+                None
+            } else {
+                Some(Selection::new(anchor, head))
+            };
+        }
+        self.modified = true;
+        true
+    }
+
+    fn shift_lines(&mut self, first: usize, last: usize, dir: i32) {
+        let shift = |line: usize| -> usize {
+            if dir < 0 {
+                if line >= first && line <= last {
+                    line - 1
+                } else if line == first - 1 {
+                    last
+                } else {
+                    line
+                }
+            } else if line >= first && line <= last {
+                line + 1
+            } else if line == last + 1 {
+                first
+            } else {
+                line
+            }
+        };
+        self.cursor.line = shift(self.cursor.line);
+        if let Some(sel) = self.selection.as_mut() {
+            sel.anchor.line = shift(sel.anchor.line);
+            sel.head.line = shift(sel.head.line);
+        }
+    }
+
     /// 剪切选区并返回被剪切的文本。
     pub fn cut(&mut self) -> Option<String> {
         let text = self.selected_text()?;
@@ -1288,5 +1540,44 @@ mod tests {
         assert_eq!(d.lines, new_lines);
         assert!(d.undo());
         assert_eq!(d.line(0), "hello WenCode");
+    }
+
+    #[test]
+    fn 行注释与块注释切换() {
+        let mut d = doc("fn main() {\n    let x = 1;\n}");
+        d.select_all();
+        assert!(d.toggle_line_comment());
+        assert_eq!(d.line(0), "// fn main() {");
+        assert_eq!(d.line(1), "    // let x = 1;");
+        assert_eq!(d.line(2), "// }");
+        assert!(d.toggle_line_comment());
+        assert_eq!(d.line(0), "fn main() {");
+        assert_eq!(d.line(1), "    let x = 1;");
+        assert!(d.undo());
+        assert_eq!(d.line(0), "// fn main() {");
+
+        let mut d = Document::from_text(None, "a.html", Language::Html, "<div>hi</div>");
+        d.set_cursor(Cursor::new(0, 3), false);
+        assert!(d.toggle_line_comment());
+        assert_eq!(d.line(0), "<!-- <div>hi</div> -->");
+        assert!(d.toggle_line_comment());
+        assert_eq!(d.line(0), "<div>hi</div>");
+    }
+
+    #[test]
+    fn 复制与移动行() {
+        let mut d = doc("a\nb\nc");
+        d.set_cursor(Cursor::new(0, 0), false);
+        assert!(d.duplicate_lines());
+        assert_eq!(d.lines, vec!["a", "a", "b", "c"]);
+        assert_eq!(d.cursor, Cursor::new(1, 0));
+        assert!(d.move_lines(1));
+        assert_eq!(d.lines, vec!["a", "b", "a", "c"]);
+        assert_eq!(d.cursor, Cursor::new(2, 0));
+        assert!(d.move_lines(-1));
+        assert_eq!(d.lines, vec!["a", "a", "b", "c"]);
+        assert_eq!(d.cursor, Cursor::new(1, 0));
+        d.set_cursor(Cursor::new(0, 0), false);
+        assert!(!d.move_lines(-1));
     }
 }
