@@ -28,7 +28,7 @@ const MAX_FIND_MATCHES: usize = 10_000;
 // ------------------------------------------------------------------ 基础枚举
 
 /// 侧边栏视图。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SidebarView {
     /// 资源管理器。
     Explorer,
@@ -65,7 +65,7 @@ impl SidebarView {
 }
 
 /// 底部面板标签。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PanelTab {
     /// 问题。
     Problems,
@@ -185,7 +185,7 @@ pub enum CursorKind {
 }
 
 /// 窗口控制按钮。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WindowControl {
     /// 最小化。
     Minimize,
@@ -196,7 +196,7 @@ pub enum WindowControl {
 }
 
 /// 标题栏右侧布局按钮。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleAction {
     /// 切换侧边栏。
     ToggleSidebar,
@@ -205,16 +205,14 @@ pub enum TitleAction {
 }
 
 /// 侧边栏可折叠分区。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SidebarSection {
-    /// 打开的编辑器。
-    OpenEditors,
     /// 工作区文件夹。
     Folder,
 }
 
 /// 状态栏条目。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusItem {
     /// 远程指示。
     Remote,
@@ -237,7 +235,7 @@ pub enum StatusItem {
 }
 
 /// 关闭确认对话框选项。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConfirmChoice {
     /// 保存后关闭。
     Save,
@@ -248,7 +246,7 @@ pub enum ConfirmChoice {
 }
 
 /// 欢迎页可点击动作。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WelcomeAction {
     /// 新建文件。
     NewFile,
@@ -270,7 +268,7 @@ pub enum ToastKind {
 }
 
 /// 鼠标命中目标。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
     /// 未命中任何控件。
     None,
@@ -301,10 +299,6 @@ pub enum Hit {
     SidebarSection(SidebarSection),
     /// 资源管理器树行。
     ExplorerRow(usize),
-    /// “打开的编辑器”行。
-    OpenEditorsRow(usize),
-    /// “打开的编辑器”关闭按钮。
-    OpenEditorsClose(usize),
     /// “打开文件夹”按钮。
     ExplorerOpenFolderButton,
     /// 侧边栏“...”动作按钮。
@@ -415,8 +409,6 @@ impl Hit {
             | Hit::ActivityBarSettings
             | Hit::SidebarSection(_)
             | Hit::ExplorerRow(_)
-            | Hit::OpenEditorsRow(_)
-            | Hit::OpenEditorsClose(_)
             | Hit::ExplorerOpenFolderButton
             | Hit::ExplorerAction
             | Hit::SearchCaseToggle
@@ -593,8 +585,6 @@ pub struct ExplorerState {
     pub selected: Option<PathBuf>,
     /// 树区域纵向滚动偏移。
     pub scroll_y: f32,
-    /// “打开的编辑器”分区是否展开。
-    pub open_editors_expanded: bool,
     /// 工作区文件夹分区是否展开。
     pub folder_expanded: bool,
     /// 扁平化后的可见树行缓存。
@@ -778,10 +768,6 @@ pub struct EditorGeometry {
 pub struct ExplorerLayout {
     /// 侧边栏标题区。
     pub header: Rect,
-    /// “打开的编辑器”分区标题。
-    pub open_header: Rect,
-    /// “打开的编辑器”行。
-    pub open_rows: Vec<Rect>,
     /// 文件夹分区标题。
     pub folder_header: Rect,
     /// 文件树行起始 y。
@@ -916,7 +902,6 @@ impl IdeApp {
             explorer: ExplorerState {
                 selected: None,
                 scroll_y: 0.0,
-                open_editors_expanded: true,
                 folder_expanded: true,
                 rows: Vec::new(),
             },
@@ -1151,25 +1136,6 @@ impl IdeApp {
         }
         let header = Rect::new(sidebar.x, sidebar.y, sidebar.w, SIDEBAR_HEADER_HEIGHT);
         let mut y = sidebar.y + SIDEBAR_HEADER_HEIGHT;
-        let mut open_rows = Vec::new();
-        let open_header = if self.tabs.is_empty() {
-            Rect::zero()
-        } else {
-            let r = Rect::new(sidebar.x, y, sidebar.w, SECTION_HEADER_HEIGHT);
-            y += SECTION_HEADER_HEIGHT;
-            if self.explorer.open_editors_expanded {
-                for i in 0..self.tabs.len() {
-                    open_rows.push(Rect::new(
-                        sidebar.x,
-                        y + i as f32 * ROW_HEIGHT,
-                        sidebar.w,
-                        ROW_HEIGHT,
-                    ));
-                }
-                y += self.tabs.len() as f32 * ROW_HEIGHT;
-            }
-            r
-        };
         let folder_header = Rect::new(sidebar.x, y, sidebar.w, SECTION_HEADER_HEIGHT);
         y += SECTION_HEADER_HEIGHT;
         let rows_visible_h = (sidebar.bottom() - y).max(0.0);
@@ -1180,8 +1146,6 @@ impl IdeApp {
         };
         Some(ExplorerLayout {
             header,
-            open_header,
-            open_rows,
             folder_header,
             rows_origin_y: y,
             rows_visible_h,
@@ -1499,17 +1463,6 @@ impl IdeApp {
                 match self.sidebar_view {
                     SidebarView::Explorer => {
                         if let Some(el) = self.explorer_layout() {
-                            if el.open_header.contains(x, y) {
-                                return Hit::SidebarSection(SidebarSection::OpenEditors);
-                            }
-                            for (i, r) in el.open_rows.iter().enumerate() {
-                                if r.contains(x, y) {
-                                    if x >= r.right() - 26.0 {
-                                        return Hit::OpenEditorsClose(i);
-                                    }
-                                    return Hit::OpenEditorsRow(i);
-                                }
-                            }
                             if el.folder_header.contains(x, y) {
                                 return Hit::SidebarSection(SidebarSection::Folder);
                             }
@@ -2000,24 +1953,8 @@ impl IdeApp {
             Hit::SidebarResize => {
                 self.drag = Some(DragState::SidebarResize);
             }
-            Hit::SidebarSection(SidebarSection::OpenEditors) => {
-                self.explorer.open_editors_expanded = !self.explorer.open_editors_expanded;
-            }
             Hit::SidebarSection(SidebarSection::Folder) => {
                 self.explorer.folder_expanded = !self.explorer.folder_expanded;
-            }
-            Hit::OpenEditorsRow(i) => {
-                if i < self.tabs.len() {
-                    self.active_tab = Some(i);
-                    if self.find.open {
-                        self.refresh_find_matches();
-                    }
-                }
-                self.search.focused = false;
-                self.find.focus = FindFocus::None;
-            }
-            Hit::OpenEditorsClose(i) => {
-                effects.extend(self.close_tab(i));
             }
             Hit::ExplorerRow(i) => {
                 if let Some(row) = self.explorer.rows.get(i).cloned() {
@@ -2821,7 +2758,6 @@ impl IdeApp {
                 self.workspace = Some(ws);
                 self.explorer.selected = None;
                 self.explorer.scroll_y = 0.0;
-                self.explorer.open_editors_expanded = true;
                 self.explorer.folder_expanded = true;
                 self.sidebar_view = SidebarView::Explorer;
                 self.sidebar_visible = true;
