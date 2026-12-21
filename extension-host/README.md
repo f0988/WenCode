@@ -13,6 +13,9 @@ Extension Host (Node.js)
 webview-host（Rust）── webview-core ── 平台后端（WebView2 / WebKitGTK / WKWebView / CEF）
 ```
 
+包内置 TypeScript 类型声明（`src/index.d.ts`，通过 `package.json` 的 `types`/`exports`
+暴露），TypeScript 扩展项目无需额外安装 `@types/vscode` 即可获得本包接口的补全与类型检查。
+
 ## 模块
 
 | 文件 | 职责 |
