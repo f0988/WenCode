@@ -57,8 +57,10 @@ struct PanelInner {
     owner: ExtensionId,
     id: WebviewId,
     view_type: String,
+    title: Mutex<Option<String>>,
     options: Mutex<WebviewOptions>,
     bounds: Mutex<Bounds>,
+    state: Mutex<Option<String>>,
     callbacks: Mutex<PanelCallbacks>,
     disposed: Mutex<bool>,
 }
@@ -80,15 +82,62 @@ impl WebviewPanel {
         options: WebviewOptions,
         visible: bool,
     ) -> Result<Self> {
-        let view_type = view_type.into();
-        let mut request = CreateWebview::new(owner.clone(), view_type.clone());
+        Self::create_with_optional_title(
+            manager,
+            owner,
+            view_type.into(),
+            None,
+            parent,
+            bounds,
+            options,
+            visible,
+        )
+        .await
+    }
+
+    /// 创建带标题的面板（对应 `window.createWebviewPanel(viewType, title, ...)`）。
+    pub async fn create_with_title(
+        manager: Arc<WebviewManager>,
+        owner: ExtensionId,
+        view_type: impl Into<String>,
+        title: impl Into<String>,
+        parent: ParentWindow,
+        bounds: Bounds,
+        options: WebviewOptions,
+        visible: bool,
+    ) -> Result<Self> {
+        Self::create_with_optional_title(
+            manager,
+            owner,
+            view_type.into(),
+            Some(title.into()),
+            parent,
+            bounds,
+            options,
+            visible,
+        )
+        .await
+    }
+
+    async fn create_with_optional_title(
+        manager: Arc<WebviewManager>,
+        owner: ExtensionId,
+        view_type: String,
+        title: Option<String>,
+        parent: ParentWindow,
+        bounds: Bounds,
+        options: WebviewOptions,
+        visible: bool,
+    ) -> Result<Self> {
+        let label = title.clone().unwrap_or_else(|| view_type.clone());
+        let mut request = CreateWebview::new(owner.clone(), label);
         request.parent = parent;
         request.bounds = bounds;
         request.options = options.clone();
         request.visible = visible;
         let id = manager.create(request).await?;
         Ok(Self::from_parts(
-            manager, owner, id, view_type, options, bounds,
+            manager, owner, id, view_type, title, options, bounds, None,
         ))
     }
 
@@ -99,7 +148,12 @@ impl WebviewPanel {
         parent: ParentWindow,
         data: &SerializedPanel,
     ) -> Result<Self> {
-        let mut request = CreateWebview::new(owner.clone(), data.view_type.clone());
+        let mut request = CreateWebview::new(
+            owner.clone(),
+            data.title
+                .clone()
+                .unwrap_or_else(|| data.view_type.clone()),
+        );
         request.parent = parent;
         request.bounds = data.bounds;
         request.options = data.options.clone();
@@ -111,8 +165,10 @@ impl WebviewPanel {
             owner,
             id,
             data.view_type.clone(),
+            data.title.clone(),
             data.options.clone(),
             data.bounds,
+            data.state.clone(),
         ))
     }
 
@@ -121,16 +177,20 @@ impl WebviewPanel {
         owner: ExtensionId,
         id: WebviewId,
         view_type: String,
+        title: Option<String>,
         options: WebviewOptions,
         bounds: Bounds,
+        state: Option<String>,
     ) -> Self {
         let inner = Arc::new(PanelInner {
             manager,
             owner,
             id,
             view_type,
+            title: Mutex::new(title),
             options: Mutex::new(options),
             bounds: Mutex::new(bounds),
+            state: Mutex::new(state),
             callbacks: Mutex::new(PanelCallbacks::new()),
             disposed: Mutex::new(false),
         });
@@ -153,6 +213,26 @@ impl WebviewPanel {
     /// 视图类型。
     pub fn view_type(&self) -> &str {
         &self.inner.view_type
+    }
+
+    /// 面板标题（对应 VS Code 的 `panel.title`）。
+    pub fn title(&self) -> Option<String> {
+        self.inner.title.lock().clone()
+    }
+
+    /// 更新面板标题。核心管理器中的标签在创建时确定，这里保存兼容层视图。
+    pub fn set_title(&self, title: impl Into<String>) {
+        *self.inner.title.lock() = Some(title.into());
+    }
+
+    /// 扩展保存的不透明状态文本（用于面板恢复）。
+    pub fn state(&self) -> Option<String> {
+        self.inner.state.lock().clone()
+    }
+
+    /// 保存扩展的不透明状态文本。
+    pub fn set_state(&self, state: Option<String>) {
+        *self.inner.state.lock() = state;
     }
 
     /// 虚拟源：`wencode-webview://<webview-id>`。
@@ -363,8 +443,13 @@ impl WebviewPanel {
         let info = self.info()?;
         Ok(SerializedPanel {
             view_type: self.inner.view_type.clone(),
-            title: info.document_title.clone(),
-            state: None,
+            title: self
+                .inner
+                .title
+                .lock()
+                .clone()
+                .or_else(|| info.document_title.clone()),
+            state: self.inner.state.lock().clone(),
             webview_id: Some(self.inner.id.clone()),
             options: self.options(),
             bounds: *self.inner.bounds.lock(),

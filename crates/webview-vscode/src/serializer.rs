@@ -13,6 +13,18 @@ use webview_core::types::{Bounds, WebviewId, WebviewOptions};
 
 use crate::panel::WebviewPanel;
 
+/// 扩展注册的面板恢复器（对应 `window.registerWebviewPanelSerializer`）。
+///
+/// 与 VS Code 的 `WebviewPanelSerializer` 语义一致：恢复面板时，宿主先用序列化
+/// 描述创建面板，再调用 [`PanelReviver::revive`] 让扩展恢复页面内容。
+pub trait PanelReviver: Send + Sync {
+    /// 该恢复器负责的视图类型。
+    fn view_type(&self) -> &str;
+
+    /// 用不透明状态恢复面板。
+    fn revive(&self, panel: &WebviewPanel, state: Value) -> Result<()>;
+}
+
 /// 序列化后的面板描述。
 ///
 /// `state` 是扩展自定义的不透明 JSON 文本（通常为 `getState()` 返回的视图状态），

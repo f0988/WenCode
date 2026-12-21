@@ -14,8 +14,8 @@
 //!
 //! ## P0（基础面板 API）
 //!
-//! * `createWebviewPanel()` → [`view::WebviewViewRegistry::create_panel`] /
-//!   [`panel::WebviewPanel::create`]；
+//! * `window.createWebviewPanel()` → [`window::Window::create_webview_panel`] /
+//!   [`view::WebviewViewRegistry::create_panel`] / [`panel::WebviewPanel::create`]；
 //! * `WebviewPanel` → [`panel::WebviewPanel`]；
 //! * `webview.html` → [`panel::WebviewPanel::set_html`]；
 //! * `postMessage()` → [`panel::WebviewPanel::post_message`]；
@@ -27,9 +27,10 @@
 //! ## P1（高级）
 //!
 //! * `retainContextWhenHidden` → [`panel::WebviewPanel::retain_context_when_hidden`]；
-//! * `WebviewPanelSerializer` → [`serializer::WebviewPanelSerializer`]；
+//! * `WebviewPanelSerializer` → [`serializer::WebviewPanelSerializer`] 与
+//!   [`window::Window::register_webview_panel_serializer`]；
 //! * `WebviewView` / `WebviewViewProvider` → [`view::WebviewView`] /
-//!   [`view::WebviewViewProvider`]；
+//!   [`view::WebviewViewProvider`] / [`window::Window::register_webview_view_provider`]；
 //! * `onDidChangeViewState` / `onDidDispose` →
 //!   [`panel::WebviewPanel::on_did_change_view_state`] /
 //!   [`panel::WebviewPanel::on_did_dispose`]。
@@ -45,20 +46,24 @@ pub mod bridge;
 pub mod panel;
 pub mod serializer;
 pub mod view;
+pub mod window;
 
 pub use bridge::{vscode_script_injector, vscode_scripts, ACQUIRE_VSCODE_SCRIPT};
 pub use panel::{
     DisposeCallback, MessageCallback, StateChangeCallback, WebviewPanel,
 };
 pub use serializer::{SerializedPanel, WebviewPanelSerializer};
+pub use serializer::PanelReviver;
 pub use view::{
     attach_view, WebviewView, WebviewViewProvider, WebviewViewRegistry,
 };
+pub use window::Window;
 
 /// 常用类型的集中导入。
 pub mod prelude {
     pub use crate::panel::WebviewPanel;
-    pub use crate::serializer::{SerializedPanel, WebviewPanelSerializer};
+    pub use crate::serializer::{PanelReviver, SerializedPanel, WebviewPanelSerializer};
     pub use crate::view::{WebviewView, WebviewViewProvider, WebviewViewRegistry};
+    pub use crate::window::Window;
     pub use crate::bridge::vscode_script_injector;
 }
