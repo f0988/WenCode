@@ -54,6 +54,9 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 
 已知限制：
 
+- 核心状态机 `crates/wencode-ide-core/src/app.rs` 仍是单体模块（输入事件、资源管理器、搜索、面板混在一起）；
+  查找算法已拆到 `crates/wencode-ide-core/src/app_find.rs`，其余待继续按功能拆分。生产路径中只剩
+  `crates/wencode-ide-core/src/syntax.rs` 主题回退处一处 `expect`（`syntect` 默认主题集为空时才会触发）。
 - 主程序 `crates/wencode-ide` 不直接依赖 `webview-*`，也不启动 Node 扩展宿主；桥接状态机在
   `crates/wencode-ide-core/src/host_link.rs`（依赖 `webview-core` 的协议成员），但发件箱
   `WenCodeApp::host_outbox` 之后还没有真正的 stdio 传输与宿主进程管理，扩展激活、贡献点、

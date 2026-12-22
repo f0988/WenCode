@@ -1006,7 +1006,8 @@ impl Document {
                     return false;
                 }
                 let first_line = non_empty[0];
-                let last_line = *non_empty.last().unwrap();
+                // `non_empty` 刚校验过非空：缺失时回退到首行，不恐慌。
+                let last_line = *non_empty.last().unwrap_or(first_line);
                 let fws = leading_ws_bytes(&self.lines[first_line]);
                 let lend = self.lines[last_line].trim_end().len();
                 let all_wrapped = self.lines[first_line][fws..].starts_with(start_token)

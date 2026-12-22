@@ -18,6 +18,7 @@
 #![warn(rust_2018_idioms)]
 
 pub mod app;
+pub mod app_find;
 pub mod commands;
 pub mod document;
 pub mod host_link;
