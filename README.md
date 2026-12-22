@@ -45,7 +45,7 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 | 全文搜索 | ◐ | 同步遍历，有文件数 / 大小 / 匹配数上限；忽略规则见 `workspace.rs` |
 | 文件编码 | ◐ | 读写统一按 UTF-8，带 BOM 处理与原子写入；不做其他编码转换 |
 | 扩展侧栏 / 扩展激活 / 命令贡献 | ⬜ | 侧边栏为静态展示层，未读取已安装扩展、未绑定贡献点 |
-| 扩展宿主与 IDE 主程序的调用链 | ⬜ | 尚无产品级通路（无扩展激活、命令 / 视图贡献、进程生命周期管理） |
+| 扩展宿主与 IDE 主程序的调用链 | ◐ | `crates/wencode-ide-core/src/host_link.rs` 接入了 JSON-RPC 2.0 桥接（Content-Length 分帧、请求序号、能力缓存）；`CommandId::FocusExtensions` 会发出 `host/capabilities`，`Effect::HostSend(Vec<u8>)` 由平台层收进发件箱。宿主进程启动与 stdio 传输尚未接入 |
 | 终端 / 问题 / 输出 / 调试面板 | ⬜ | 标签页为占位提示，未接入真实 shell、LSP 或 DAP |
 | Webview 兼容层（`extension-host` + `webview-*`） | ◐ | 仅覆盖 Webview 相关 API；不含 `commands` / `workspace` / `window` 等核心 API |
 | 扩展安全模型 | ◐ | 有 CSP、`localResourceRoots`、归属校验；无扩展沙箱、权限声明与签名校验 |
@@ -54,8 +54,10 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 
 已知限制：
 
-- 主程序 `crates/wencode-ide` 不依赖任何 `webview-*` crate，也不启动 Node 扩展宿主；
-  要让真实 VS Code 扩展运行起来，还需要重新设计扩展激活、贡献点、状态同步与进程生命周期。
+- 主程序 `crates/wencode-ide` 不直接依赖 `webview-*`，也不启动 Node 扩展宿主；桥接状态机在
+  `crates/wencode-ide-core/src/host_link.rs`（依赖 `webview-core` 的协议成员），但发件箱
+  `WenCodeApp::host_outbox` 之后还没有真正的 stdio 传输与宿主进程管理，扩展激活、贡献点、
+  状态同步仍未实现。
 - 搜索与目录读取是同步模型，会占用 UI 线程；大仓库下结果可能被上限截断。
 - `crates/webview-cef` 只是预留接入层，没有真实 CEF 集成。
 - 本仓库的 Rust 侧代码**未经过持续编译与型别检查验证**，首次构建可能会暴露出意外的问题。

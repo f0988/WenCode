@@ -4441,8 +4441,10 @@ name = "wencode-ide-core"
 version = "0.1.0"
 dependencies = [
  "fuzzy-matcher",
+ "serde_json",
  "syntect",
  "tempfile",
+ "webview-core",
 ]
 
 [[package]]

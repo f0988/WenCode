@@ -10,6 +10,7 @@ use crate::document::{
     char_to_byte, col_at_units, is_word_char, prefix_units, Cursor, Document, Eol, Language,
     Selection,
 };
+use crate::host_link::{HostIn, HostLink};
 use crate::layout::*;
 use crate::syntax::HighlightCache;
 use crate::theme::*;
@@ -501,6 +502,8 @@ pub enum Effect {
     MinimizeWindow,
     /// 最大化 / 还原窗口。
     ToggleMaximizeWindow,
+    /// 向扩展宿主 / Webview 宿主发送一帧 JSON-RPC 请求（已含 `Content-Length` 头）。
+    HostSend(Vec<u8>),
     /// 退出应用。
     Exit,
 }
@@ -913,6 +916,8 @@ pub struct IdeApp {
     pub closed_tabs: Vec<ClosedTab>,
     /// 是否处于 Ctrl+K 和弦等待第二键状态。
     pub chord_k: bool,
+    /// 扩展宿主桥接状态（JSON-RPC 2.0：请求序号、待回计数、宿主能力摘要）。
+    pub host: HostLink,
     base_char_width: f32,
     base_line_height: f32,
     untitled_counter: u32,
@@ -961,6 +966,7 @@ impl IdeApp {
             zoom: 1.0,
             closed_tabs: Vec::new(),
             chord_k: false,
+            host: HostLink::new(),
             base_char_width: 8.0,
             base_line_height: EDITOR_LINE_HEIGHT,
             untitled_counter: 0,
@@ -968,6 +974,37 @@ impl IdeApp {
         app.log("WenCode 主界面已启动（原生跨平台 IDE 外壳）".to_string());
         app.relayout();
         app
+    }
+
+    /// 喂入从扩展宿主（`webview-host`）读到的字节，并把消息反映到界面状态。
+    pub fn on_host_bytes(&mut self, chunk: &[u8], effects: &mut Vec<Effect>) {
+        match self.host.feed(chunk) {
+            Ok(inbox) => self.on_host_in(inbox, effects),
+            Err(err) => self.log(format!("[扩展宿主] 帧解码失败：{err}")),
+        }
+    }
+
+    /// 处理从扩展宿主收到的消息。
+    pub fn on_host_in(&mut self, inbox: Vec<HostIn>, _effects: &mut Vec<Effect>) {
+        for message in inbox {
+            match message {
+                HostIn::Response { id, result, error } => {
+                    if let Some(err) = error {
+                        self.log(format!("[扩展宿主] 请求 {id} 失败：{err}"));
+                    } else {
+                        if let Some(text) = result {
+                            self.log(format!("[扩展宿主] 请求 {id} 结果：{text}"));
+                        }
+                    }
+                }
+                HostIn::Notification { method, params } => {
+                    self.log(format!("[扩展宿主] 通知 {method}：{params}"));
+                }
+                HostIn::Unknown => {
+                    self.log("[扩展宿主] 收到无法归类的消息".to_string());
+                }
+            }
+        }
     }
 
     /// 写入渲染层测量的字体度量（等宽字符宽度与行高）。
@@ -2762,6 +2799,10 @@ impl IdeApp {
                 self.sidebar_visible = true;
                 self.sidebar_view = SidebarView::Extensions;
                 self.search.focused = false;
+                // 第一次打开扩展侧边栏时向宿主询问能力，打通 IDE ⇄ 扩展宿主的通路。
+                if !self.host.is_connected() {
+                    effects.push(Effect::HostSend(self.host.frame_capabilites()));
+                }
             }
             CommandId::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;

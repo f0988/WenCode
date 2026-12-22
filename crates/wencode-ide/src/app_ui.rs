@@ -35,6 +35,8 @@ pub struct WenCodeApp {
     watcher: Option<WatchHandle>,
     watched_root: Option<PathBuf>,
     last_fs_refresh_ms: u64,
+    /// 待发给扩展宿主的 JSON-RPC 帧（平台层接入 stdio 后直接冲刷）。
+    host_outbox: Vec<Vec<u8>>,
 }
 
 impl WenCodeApp {
@@ -68,7 +70,15 @@ impl WenCodeApp {
             watcher: None,
             watched_root: None,
             last_fs_refresh_ms: 0,
+            host_outbox: Vec::new(),
         }
+    }
+
+    /// 供平台层（宿主管道读取线程）喂入扩展宿主发来的字节。
+    pub fn on_host_bytes(&mut self, ctx: &egui::Context, chunk: &[u8]) {
+        let mut effects = Vec::new();
+        self.app.on_host_bytes(chunk, &mut effects);
+        self.apply_effects(ctx, effects);
     }
 
     /// 根据当前工作区创建 / 重建文件监视器（`notify` 库）。
@@ -155,6 +165,12 @@ impl WenCodeApp {
                 Effect::ToggleMaximizeWindow => {
                     let cur = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!cur));
+                }
+                Effect::HostSend(frame) => {
+                    // 扩展宿主（webview-host）的标准输入管道尚未由平台层接入：
+                    // 先缓存在发件箱中，传输层接好后直接冲刷 [`WenCodeApp::host_outbox`]。
+                    self.host_outbox.push(frame);
+                    ctx.request_repaint();
                 }
                 Effect::Exit => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
