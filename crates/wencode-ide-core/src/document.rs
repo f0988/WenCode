@@ -3,6 +3,9 @@
 //! 文档内部统一以 `\n` 分行（每行不含换行符），保存时再按 [`Eol`] 还原为
 //! `\n` 或 `\r\n`。列号（`col`）以 Unicode 标量（`char`）计数，渲染层用
 //! [`prefix_units`] 把字符列换算成显示宽度（制表符按 4 列展开、宽字符占 2 列）。
+//! 文件按原编码（UTF-8 / 带 BOM 的 UTF-8 / UTF-16 LE / UTF-16 BE）读取，
+//! 保存时写回同一编码，并以“同目录临时文件 + 原子重命名”的方式落盘，
+//! 避免写入中断留下被截断的目标文件。
 
 use std::path::{Path, PathBuf};
 
@@ -209,6 +212,123 @@ impl Eol {
     }
 }
 
+/// 文件文本编码。保存时按读取到的原编码写回，避免破坏非 UTF-8 文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TextEncoding {
+    /// UTF-8（无 BOM）。
+    #[default]
+    Utf8,
+    /// UTF-8（带 BOM）。
+    Utf8Bom,
+    /// UTF-16 小端（带 BOM）。
+    Utf16Le,
+    /// UTF-16 大端（带 BOM）。
+    Utf16Be,
+}
+
+impl TextEncoding {
+    /// 状态栏 / 提示中显示的名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            TextEncoding::Utf8 => "UTF-8",
+            TextEncoding::Utf8Bom => "UTF-8 with BOM",
+            TextEncoding::Utf16Le => "UTF-16 LE",
+            TextEncoding::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
+/// 按 BOM 与 UTF-8 合法性解码字节。
+///
+/// 返回 `None` 表示不是受支持的编码（非法 UTF-8、UTF-16 未配对的代理项等），
+/// 调用方应避免以原编码写回，防止数据损坏。
+fn decode_bytes(bytes: &[u8]) -> Option<(String, TextEncoding)> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        let text = std::str::from_utf8(rest).ok()?.to_string();
+        return Some((text, TextEncoding::Utf8Bom));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true).map(|text| (text, TextEncoding::Utf16Le));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false).map(|text| (text, TextEncoding::Utf16Be));
+    }
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(|text| (text.to_string(), TextEncoding::Utf8))
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let unit = if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        };
+        units.push(unit);
+    }
+    String::from_utf16(&units).ok()
+}
+
+/// 按指定编码把文本编码为字节（UTF-16 总是写入 BOM）。
+pub fn encode_text(text: &str, encoding: TextEncoding) -> Vec<u8> {
+    match encoding {
+        TextEncoding::Utf8 => text.as_bytes().to_vec(),
+        TextEncoding::Utf8Bom => {
+            let mut out = Vec::with_capacity(text.len() + 3);
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
+        TextEncoding::Utf16Le => {
+            let mut out = Vec::with_capacity(text.len() * 2 + 2);
+            out.extend_from_slice(&[0xFF, 0xFE]);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        }
+        TextEncoding::Utf16Be => {
+            let mut out = Vec::with_capacity(text.len() * 2 + 2);
+            out.extend_from_slice(&[0xFE, 0xFF]);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out
+        }
+    }
+}
+
+/// 先写入同目录临时文件并落盘，再原子重命名到目标路径。
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wencode");
+    let tmp = dir.join(format!(".{name}.wencode-tmp-{}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("保存失败：{e}"))
+}
+
 /// 文本位置（0 起始的行号与字符列号）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cursor {
@@ -361,6 +481,8 @@ pub struct Document {
     pub lines: Vec<String>,
     /// 行尾序列。
     pub eol: Eol,
+    /// 文件文本编码（保存时按原编码写回）。
+    pub encoding: TextEncoding,
     /// 是否有未保存修改。
     pub modified: bool,
     /// 是否只读（二进制 / 超大文件占位）。
@@ -385,6 +507,7 @@ impl Document {
             language,
             lines: vec![String::new()],
             eol: Eol::Lf,
+            encoding: TextEncoding::Utf8,
             modified: false,
             read_only: false,
             message: None,
@@ -418,6 +541,7 @@ impl Document {
             language,
             lines,
             eol,
+            encoding: TextEncoding::Utf8,
             modified: false,
             read_only: false,
             message: None,
@@ -459,10 +583,25 @@ impl Document {
                 "该文件是二进制文件，无法在文本编辑器中显示。".into(),
             ));
         }
-        let text = String::from_utf8_lossy(&bytes);
-        let mut doc = Self::from_text(Some(path.to_path_buf()), name, language, &text);
-        doc.modified = false;
-        Ok(doc)
+        match decode_bytes(&bytes) {
+            Some((text, encoding)) => {
+                let mut doc = Self::from_text(Some(path.to_path_buf()), name, language, &text);
+                doc.encoding = encoding;
+                doc.modified = false;
+                Ok(doc)
+            }
+            None => {
+                // 无法识别编码时不按 UTF-8 写回，避免用替换字符覆盖原文件。
+                let text = String::from_utf8_lossy(&bytes);
+                let mut doc = Self::from_text(Some(path.to_path_buf()), name, language, &text);
+                doc.read_only = true;
+                doc.message = Some(
+                    "该文件的文本编码不受支持（非 UTF-8 / UTF-16），已以只读方式打开以避免损坏原文件。"
+                        .to_string(),
+                );
+                Ok(doc)
+            }
+        }
     }
 
     fn placeholder(
@@ -481,6 +620,11 @@ impl Document {
     /// 拼接为完整文本（使用文档的行尾序列）。
     pub fn to_text(&self) -> String {
         self.lines.join(self.eol.sequence())
+    }
+
+    /// 按文档编码编码为写入磁盘的字节。
+    pub fn to_bytes(&self) -> Vec<u8> {
+        encode_text(&self.to_text(), self.encoding)
     }
 
     /// 行数（至少为 1）。
@@ -1169,7 +1313,7 @@ impl Document {
         if self.read_only {
             return Err("只读文档无法保存".into());
         }
-        std::fs::write(&path, self.to_text().as_bytes()).map_err(|e| format!("保存失败：{e}"))?;
+        write_atomic(&path, &self.to_bytes())?;
         self.modified = false;
         Ok(())
     }
@@ -1580,5 +1724,39 @@ mod tests {
         assert_eq!(d.cursor, Cursor::new(1, 0));
         d.set_cursor(Cursor::new(0, 0), false);
         assert!(!d.move_lines(-1));
+    }
+
+    #[test]
+    fn 编码探测与按原编码原子写回() {
+        let dir = tempfile::tempdir().unwrap();
+        let utf16_le = dir.path().join("le.txt");
+        let bytes = encode_text("你好\r\nabc", TextEncoding::Utf16Le);
+        std::fs::write(&utf16_le, &bytes).unwrap();
+        let mut d = Document::load(&utf16_le).unwrap();
+        assert_eq!(d.encoding, TextEncoding::Utf16Le);
+        assert_eq!(d.eol, Eol::CrLf);
+        assert_eq!(d.to_text(), "你好\r\nabc");
+        d.save().unwrap();
+        let saved = std::fs::read(&utf16_le).unwrap();
+        assert_eq!(&saved[..2], &[0xFF, 0xFE]);
+        let reloaded = Document::load(&utf16_le).unwrap();
+        assert!(!reloaded.read_only);
+        assert_eq!(reloaded.to_text(), "你好\r\nabc");
+        // 保存不应残留临时文件
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.contains("wencode-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // 非法 UTF-8 文件以只读方式打开，拒绝保存以免损坏原文件
+        let bad = dir.path().join("bad.txt");
+        std::fs::write(&bad, [0xFF, 0x41, 0x42]).unwrap();
+        let mut bad_doc = Document::load(&bad).unwrap();
+        assert!(bad_doc.read_only);
+        assert!(bad_doc.message.is_some());
+        assert!(bad_doc.save().is_err());
     }
 }
