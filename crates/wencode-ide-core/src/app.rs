@@ -1152,7 +1152,7 @@ impl IdeApp {
     pub fn editor_geometry(&self) -> EditorGeometry {
         let area = self.layout.editor;
         let tab = self.active_tab();
-        let total_lines = tab.map(|t| t.doc.lines.len()).unwrap_or(1).max(1);
+        let total_lines = tab.map(|t| t.doc.line_count()).unwrap_or(1).max(1);
         let digits = total_lines.to_string().len().max(2) as f32;
         let gutter_w = (digits * self.char_width + 26.0).max(46.0);
         let scrollbar = Rect::new(area.right() - SCROLLBAR_WIDTH, area.y, SCROLLBAR_WIDTH, area.h);
@@ -1204,9 +1204,9 @@ impl IdeApp {
         let line = ((y - geo.area.y + tab.scroll_y) / geo.line_height)
             .floor()
             .max(0.0) as usize;
-        let line = line.min(tab.doc.lines.len().saturating_sub(1));
+        let line = line.min(tab.doc.line_count().saturating_sub(1));
         let units = (x - geo.text_left) / geo.char_width;
-        let prefix = prefix_units(tab.doc.line(line), TAB_SIZE);
+        let prefix = prefix_units(&tab.doc.line(line), TAB_SIZE);
         Cursor::new(line, col_at_units(&prefix, units))
     }
 
@@ -2652,7 +2652,7 @@ impl IdeApp {
         let line = self.tabs[idx].doc.cursor.line;
         {
             let tab = &mut self.tabs[idx];
-            tab.highlight.update(&tab.doc.lines, line);
+            tab.highlight.update(&tab.doc.lines(), line);
         }
         self.reset_blink();
         if self.find.open {
@@ -2667,7 +2667,7 @@ impl IdeApp {
         }
         {
             let tab = &mut self.tabs[idx];
-            tab.highlight.rebuild(&tab.doc.lines);
+            tab.highlight.rebuild(&tab.doc.lines());
         }
         self.reset_blink();
         if self.find.open {
@@ -2691,7 +2691,7 @@ impl IdeApp {
             tab.scroll_y = (line_bottom - geo.area.h + geo.line_height).max(0.0);
         }
         tab.scroll_y = tab.scroll_y.clamp(0.0, geo.max_scroll_y);
-        let prefix = prefix_units(tab.doc.line(line), TAB_SIZE);
+        let prefix = prefix_units(&tab.doc.line(line), TAB_SIZE);
         let col = tab.doc.cursor.col.min(prefix.len().saturating_sub(1));
         let caret_x = prefix[col] * geo.char_width;
         let view_w = (geo.text_right - geo.text_left - 24.0).max(60.0);
@@ -2849,7 +2849,7 @@ impl IdeApp {
             }
             CommandId::ReopenClosedEditor => {
                 if let Some(closed) = self.closed_tabs.pop() {
-                    let highlight = HighlightCache::new(closed.doc.language, &closed.doc.lines);
+                    let highlight = HighlightCache::new(closed.doc.language, &closed.doc.lines());
                     self.tabs.push(EditorTab {
                         doc: closed.doc,
                         highlight,
@@ -2958,7 +2958,7 @@ impl IdeApp {
         self.untitled_counter += 1;
         let title = format!("Untitled-{}", self.untitled_counter);
         let doc = Document::empty(title, Language::PlainText);
-        let highlight = HighlightCache::new(doc.language, &doc.lines);
+        let highlight = HighlightCache::new(doc.language, &doc.lines());
         self.tabs.push(EditorTab {
             doc,
             highlight,
@@ -2987,7 +2987,7 @@ impl IdeApp {
         }
         match Document::load(&canonical) {
             Ok(doc) => {
-                let highlight = HighlightCache::new(doc.language, &doc.lines);
+                let highlight = HighlightCache::new(doc.language, &doc.lines());
                 self.tabs.push(EditorTab {
                     doc,
                     highlight,
@@ -3015,7 +3015,7 @@ impl IdeApp {
         let line_height = self.line_height;
         {
             let tab = &mut self.tabs[idx];
-            let max_line = tab.doc.lines.len().saturating_sub(1);
+            let max_line = tab.doc.line_count().saturating_sub(1);
             let l = line.unwrap_or(0).min(max_line);
             let c = col.unwrap_or(0).min(tab.doc.line_len(l));
             tab.doc.cursor = Cursor::new(l, c);
@@ -3102,7 +3102,7 @@ impl IdeApp {
             doc.selection = selection;
             self.tabs[i].doc = doc;
             let tab = &mut self.tabs[i];
-            tab.highlight.rebuild(&tab.doc.lines);
+            tab.highlight.rebuild(&tab.doc.lines());
             reloaded.push(title);
         }
         for name in reloaded {
@@ -3170,7 +3170,7 @@ impl IdeApp {
             tab.doc.language = language;
             tab.doc.read_only = false;
             tab.doc.message = None;
-            tab.highlight = HighlightCache::new(language, &tab.doc.lines);
+            tab.highlight = HighlightCache::new(language, &tab.doc.lines());
         }
         match self.tabs[idx].doc.save() {
             Ok(()) => {
@@ -3195,7 +3195,7 @@ impl IdeApp {
         }
         let tab = &mut self.tabs[idx];
         tab.doc.language = language;
-        tab.highlight = HighlightCache::new(language, &tab.doc.lines);
+        tab.highlight = HighlightCache::new(language, &tab.doc.lines());
         let title = tab.doc.title.clone();
         self.log(format!(
             "已更改语言模式：{title} → {}",
@@ -3270,8 +3270,8 @@ impl IdeApp {
         let selected = self.tabs[idx].doc.selection_range().and_then(|(start, end)| {
             if start.line == end.line && start != end {
                 let line = self.tabs[idx].doc.line(start.line);
-                let a = char_to_byte(line, start.col);
-                let b = char_to_byte(line, end.col);
+                let a = char_to_byte(&line, start.col);
+                let b = char_to_byte(&line, end.col);
                 Some((start, end, line[a..b].to_string()))
             } else {
                 None
@@ -3316,7 +3316,7 @@ impl IdeApp {
             .and_then(|i| self.find.matches.get(i).copied());
         let doc = &self.tabs[idx].doc;
         let matches = compute_find_matches(
-            &doc.lines,
+            &doc.lines(),
             &self.find.query,
             self.find.case_sensitive,
             self.find.whole_word,
@@ -3422,8 +3422,9 @@ impl IdeApp {
         let mut count = 0usize;
         let changed = {
             let doc = &mut self.tabs[idx].doc;
-            let mut new_lines = doc.lines.clone();
-            for (li, line) in doc.lines.iter().enumerate() {
+            let lines = doc.lines();
+            let mut new_lines = lines.clone();
+            for (li, line) in lines.iter().enumerate() {
                 let mut out = String::with_capacity(line.len());
                 let mut last = 0usize;
                 let mut touched = false;
@@ -4166,9 +4167,9 @@ mod tests {
         app.execute_command(CommandId::ToggleLineComment);
         assert_eq!(app.tabs[0].doc.line(1), "// beta");
 
-        let before = app.tabs[0].doc.lines.len();
+        let before = app.tabs[0].doc.line_count();
         app.execute_command(CommandId::DuplicateLine);
-        assert_eq!(app.tabs[0].doc.lines.len(), before + 1);
+        assert_eq!(app.tabs[0].doc.line_count(), before + 1);
 
         app.execute_command(CommandId::ToggleEol);
         assert_eq!(app.tabs[0].doc.eol, Eol::CrLf);

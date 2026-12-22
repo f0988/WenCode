@@ -1,17 +1,23 @@
-//! 文本文档模型：语言识别、行存储、光标 / 选区、编辑操作与撤销重做。
+//! 文本文档模型：语言识别、编辑内核适配、光标 / 选区、编辑操作与撤销重做。
 //!
-//! 文档内部统一以 `\n` 分行（每行不含换行符），保存时再按 [`Eol`] 还原为
-//! `\n` 或 `\r\n`。列号（`col`）以 Unicode 标量（`char`）计数，渲染层用
-//! [`prefix_units`] 把字符列换算成显示宽度（制表符按 4 列展开、宽字符占 2 列）。
+//! 文本缓冲、插入 / 删除与基于变更（`cosmic_text::Change`）的撤销重做建立在
+//! COSMIC Text 的 [`Editor`] 编辑内核之上；文档对外仍以 `\n` 分行（每行不含
+//! 换行符），列号（`col`）以 Unicode 标量（`char`）计数，并与内核的字节索引在
+//! 边界处换算，渲染层用 [`prefix_units`] 把字符列换算成显示宽度。
 //! 文件按原编码（UTF-8 / 带 BOM 的 UTF-8 / UTF-16 LE / UTF-16 BE）读取，
 //! 保存时写回同一编码，并以“同目录临时文件 + 原子重命名”的方式落盘，
 //! 避免写入中断留下被截断的目标文件。
 
 use std::path::{Path, PathBuf};
 
+use cosmic_text::{
+    Attrs, AttrsList, Buffer, BufferLine, Change, Cursor as TextCursor, Edit, Editor, LineEnding,
+    Metrics, Selection as TextSelection, Shaping,
+};
+
 use crate::theme::{MAX_FILE_BYTES, TAB_SIZE};
 
-/// 单次撤销栈最多保留的快照数。
+/// 撤销栈最多保留的变更数。
 const MAX_UNDO: usize = 300;
 /// 撤销栈占用内存上限（字节）。
 const MAX_UNDO_BYTES: usize = 48 * 1024 * 1024;
@@ -460,15 +466,44 @@ pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-#[derive(Clone)]
-struct Snapshot {
-    lines: Vec<String>,
-    cursor: Cursor,
-    selection: Option<Selection>,
-    modified: bool,
+/// 编辑内核默认字号（仅用于内核的行/字形度量）。
+const KERNEL_FONT_SIZE: f32 = 14.0;
+/// 编辑内核默认行高。
+const KERNEL_LINE_HEIGHT: f32 = 20.0;
+
+/// 用规范化后的文本构造 COSMIC Text 编辑内核。
+///
+/// `Editor<'static>` 以自有 `Buffer` 形式持有文本缓冲（每行一个 `BufferLine`，
+/// 非末行以 `LineEnding::Lf` 结尾，末行为 `LineEnding::None`），从而可以在文档
+/// 克隆时一并复制。
+fn build_editor(text: &str) -> Editor<'static> {
+    let metrics = Metrics::new(KERNEL_FONT_SIZE, KERNEL_LINE_HEIGHT);
+    let mut buffer = Buffer::new_empty(metrics);
+    let attrs = Attrs::new();
+    let parts: Vec<&str> = text.split('\n').collect();
+    let last = parts.len().saturating_sub(1);
+    buffer.lines = parts
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let ending = if index < last {
+                LineEnding::Lf
+            } else {
+                LineEnding::None
+            };
+            BufferLine::new(*line, ending, AttrsList::new(&attrs), Shaping::Advanced)
+        })
+        .collect();
+    buffer.set_tab_width(TAB_SIZE as u16);
+    let mut editor: Editor<'static> = Editor::new(buffer);
+    editor.set_redraw(true);
+    editor
 }
 
 /// 文本文档。
+///
+/// 文本缓冲与编辑操作（插入、删除、变更记录）由 COSMIC Text 的 [`Editor`]
+/// 内核承担；对外列号仍以 Unicode 标量计数，在调用内核时按行换算为字节索引。
 #[derive(Clone)]
 pub struct Document {
     /// 文件路径；`None` 表示未保存的新建文件。
@@ -477,8 +512,6 @@ pub struct Document {
     pub title: String,
     /// 语言。
     pub language: Language,
-    /// 文本行（至少一行，不含换行符）。
-    pub lines: Vec<String>,
     /// 行尾序列。
     pub eol: Eol,
     /// 文件文本编码（保存时按原编码写回）。
@@ -493,8 +526,10 @@ pub struct Document {
     pub cursor: Cursor,
     /// 当前选区。
     pub selection: Option<Selection>,
-    undo_stack: Vec<Snapshot>,
-    redo_stack: Vec<Snapshot>,
+    /// COSMIC Text 编辑内核（文本缓冲、变更记录与布局缓存）。
+    editor: Editor<'static>,
+    undo_stack: Vec<Change>,
+    redo_stack: Vec<Change>,
     undo_bytes: usize,
 }
 
@@ -505,7 +540,6 @@ impl Document {
             path: None,
             title: title.into(),
             language,
-            lines: vec![String::new()],
             eol: Eol::Lf,
             encoding: TextEncoding::Utf8,
             modified: false,
@@ -513,6 +547,7 @@ impl Document {
             message: None,
             cursor: Cursor::default(),
             selection: None,
+            editor: build_editor(""),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             undo_bytes: 0,
@@ -529,17 +564,11 @@ impl Document {
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let eol = if raw.contains("\r\n") { Eol::CrLf } else { Eol::Lf };
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-        let lines: Vec<String> = normalized.split('\n').map(|s| s.to_string()).collect();
-        let lines = if lines.is_empty() {
-            vec![String::new()]
-        } else {
-            lines
-        };
+        let editor = build_editor(&normalized);
         Self {
             path,
             title: title.into(),
             language,
-            lines,
             eol,
             encoding: TextEncoding::Utf8,
             modified: false,
@@ -547,6 +576,7 @@ impl Document {
             message: None,
             cursor: Cursor::default(),
             selection: None,
+            editor,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             undo_bytes: 0,
@@ -619,7 +649,17 @@ impl Document {
 
     /// 拼接为完整文本（使用文档的行尾序列）。
     pub fn to_text(&self) -> String {
-        self.lines.join(self.eol.sequence())
+        let separator = self.eol.sequence();
+        let mut out = String::new();
+        self.editor.with_buffer(|buffer| {
+            for (index, line) in buffer.lines.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(separator);
+                }
+                out.push_str(line.text());
+            }
+        });
+        out
     }
 
     /// 按文档编码编码为写入磁盘的字节。
@@ -629,12 +669,33 @@ impl Document {
 
     /// 行数（至少为 1）。
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        self.editor.with_buffer(|buffer| buffer.lines.len().max(1))
     }
 
-    /// 取某行文本。
-    pub fn line(&self, line: usize) -> &str {
-        self.lines.get(line).map(String::as_str).unwrap_or("")
+    /// 全部行的文本快照（供语法高亮缓存、整体替换等只读场景使用）。
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = self.editor.with_buffer(|buffer| {
+            buffer
+                .lines
+                .iter()
+                .map(|line| line.text().to_string())
+                .collect::<Vec<String>>()
+        });
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
+    }
+
+    /// 取某行文本（拷贝为独立 `String`，超出范围返回空串）。
+    pub fn line(&self, line: usize) -> String {
+        self.editor.with_buffer(|buffer| {
+            buffer
+                .lines
+                .get(line)
+                .map(|entry| entry.text().to_string())
+                .unwrap_or_default()
+        })
     }
 
     /// 某行的字符数。
@@ -644,23 +705,97 @@ impl Document {
 
     /// 全文最大显示宽度（单位数）。
     pub fn max_line_units(&self) -> f32 {
-        self.lines
-            .iter()
-            .map(|l| line_units(l, TAB_SIZE))
-            .fold(0.0, f32::max)
+        self.editor.with_buffer(|buffer| {
+            buffer
+                .lines
+                .iter()
+                .map(|l| line_units(l.text(), TAB_SIZE))
+                .fold(0.0, f32::max)
+        })
     }
 
     /// 文档末尾位置。
     pub fn end_pos(&self) -> Cursor {
-        let line = self.lines.len().saturating_sub(1);
+        let line = self.line_count().saturating_sub(1);
         Cursor::new(line, self.line_len(line))
     }
 
     /// 把任意位置限制在文档范围内。
     pub fn clamp_pos(&self, pos: Cursor) -> Cursor {
-        let line = pos.line.min(self.lines.len().saturating_sub(1));
+        let line = pos.line.min(self.line_count().saturating_sub(1));
         let col = pos.col.min(self.line_len(line));
         Cursor::new(line, col)
+    }
+
+    // ------------------------------------------------------------ 内核适配
+
+    /// 文档位置（字符列）→ COSMIC Text 光标（字节索引）。
+    fn to_kernel_cursor(&self, pos: Cursor) -> TextCursor {
+        let line = pos.line.min(self.line_count().saturating_sub(1));
+        let text = self.line(line);
+        let col = pos.col.min(text.chars().count());
+        TextCursor::new(line, char_to_byte(&text, col))
+    }
+
+    /// COSMIC Text 光标（字节索引）→ 文档位置（字符列）。
+    fn from_kernel_cursor(&self, pos: TextCursor) -> Cursor {
+        let text = self.line(pos.line);
+        let byte = pos.index.min(text.len());
+        Cursor::new(pos.line, byte_to_char(&text, byte))
+    }
+
+    /// 估算一条变更占用的内存（字节），用于撤销栈上限。
+    fn change_bytes(change: &Change) -> usize {
+        change
+            .items
+            .iter()
+            .map(|item| item.text.len() + 64)
+            .sum()
+    }
+
+    /// 开启一次撤销事务；期间所有内核编辑合并为一条变更。
+    fn begin_change(&mut self) {
+        self.editor.start_change();
+    }
+
+    /// 结束撤销事务并把变更压入撤销栈（清空重做栈、按上限裁剪）。
+    fn commit_change(&mut self) {
+        let Some(change) = self.editor.finish_change() else {
+            return;
+        };
+        if change.items.is_empty() {
+            return;
+        }
+        self.undo_bytes = self.undo_bytes.saturating_add(Self::change_bytes(&change));
+        self.undo_stack.push(change);
+        while self.undo_stack.len() > MAX_UNDO || self.undo_bytes > MAX_UNDO_BYTES {
+            if self.undo_stack.is_empty() {
+                break;
+            }
+            let old = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(Self::change_bytes(&old));
+        }
+        self.redo_stack.clear();
+    }
+
+    /// 通过内核把 `[start, end)` 替换为 `text`，返回替换后文本末尾的位置。
+    ///
+    /// 不自行开启 / 提交撤销事务，由调用方组合批量编辑后统一提交。
+    fn kernel_replace(&mut self, start: Cursor, end: Cursor, text: &str) -> Cursor {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let k_start = self.to_kernel_cursor(start);
+        let k_end = self.to_kernel_cursor(end);
+        if k_start != k_end {
+            self.editor.delete_range(k_start, k_end);
+        }
+        let new_cursor = if normalized.is_empty() {
+            k_start
+        } else {
+            self.editor.insert_at(k_start, &normalized, None)
+        };
+        self.editor.set_cursor(new_cursor);
+        self.editor.set_selection(TextSelection::None);
+        self.from_kernel_cursor(new_cursor)
     }
 
     /// 规范化后的选区范围；无选区时返回 `None`。
@@ -675,59 +810,24 @@ impl Document {
         let (start, end) = self.selection_range()?;
         if start.line == end.line {
             let line = self.line(start.line);
-            let a = char_to_byte(line, start.col);
-            let b = char_to_byte(line, end.col);
+            let a = char_to_byte(&line, start.col);
+            let b = char_to_byte(&line, end.col);
             return Some(line[a..b].to_string());
         }
         let mut out = String::new();
         let first = self.line(start.line);
-        out.push_str(&first[char_to_byte(first, start.col)..]);
+        out.push_str(&first[char_to_byte(&first, start.col)..]);
         for line in start.line + 1..end.line {
             out.push('\n');
-            out.push_str(self.line(line));
+            out.push_str(&self.line(line));
         }
         out.push('\n');
         let last = self.line(end.line);
-        out.push_str(&last[..char_to_byte(last, end.col)]);
+        out.push_str(&last[..char_to_byte(&last, end.col)]);
         Some(out)
     }
 
     // ------------------------------------------------------------ 撤销 / 重做
-
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            lines: self.lines.clone(),
-            cursor: self.cursor,
-            selection: self.selection,
-            modified: self.modified,
-        }
-    }
-
-    fn snapshot_bytes(lines: &[String]) -> usize {
-        lines.iter().map(|l| l.len() + 24).sum()
-    }
-
-    fn restore(&mut self, snap: Snapshot) {
-        self.lines = snap.lines;
-        self.cursor = self.clamp_pos(snap.cursor);
-        self.selection = snap.selection;
-        self.modified = snap.modified;
-    }
-
-    fn push_undo(&mut self) {
-        let snap = self.snapshot();
-        let bytes = Self::snapshot_bytes(&snap.lines);
-        self.undo_stack.push(snap);
-        self.undo_bytes = self.undo_bytes.saturating_add(bytes);
-        while self.undo_stack.len() > MAX_UNDO || self.undo_bytes > MAX_UNDO_BYTES {
-            if self.undo_stack.is_empty() {
-                break;
-            }
-            let old = self.undo_stack.remove(0);
-            self.undo_bytes = self.undo_bytes.saturating_sub(Self::snapshot_bytes(&old.lines));
-        }
-        self.redo_stack.clear();
-    }
 
     /// 是否可撤销。
     pub fn can_undo(&self) -> bool {
@@ -744,15 +844,24 @@ impl Document {
         if self.read_only {
             return false;
         }
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(change) = self.undo_stack.pop() else {
             return false;
         };
         self.undo_bytes = self
             .undo_bytes
-            .saturating_sub(Self::snapshot_bytes(&prev.lines));
-        let current = self.snapshot();
-        self.redo_stack.push(current);
-        self.restore(prev);
+            .saturating_sub(Self::change_bytes(&change));
+        let mut reversed = change.clone();
+        reversed.reverse();
+        if !self.editor.apply_change(&reversed) {
+            self.undo_bytes = self.undo_bytes.saturating_add(Self::change_bytes(&change));
+            self.undo_stack.push(change);
+            return false;
+        }
+        self.redo_stack.push(change);
+        let cursor = self.editor.cursor();
+        self.cursor = self.clamp_pos(self.from_kernel_cursor(cursor));
+        self.selection = None;
+        self.modified = true;
         true
     }
 
@@ -761,15 +870,21 @@ impl Document {
         if self.read_only {
             return false;
         }
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(change) = self.redo_stack.pop() else {
             return false;
         };
-        let current = self.snapshot();
-        self.undo_stack.push(current);
+        if !self.editor.apply_change(&change) {
+            self.redo_stack.push(change);
+            return false;
+        }
         self.undo_bytes = self
             .undo_bytes
-            .saturating_add(Self::snapshot_bytes(&next.lines));
-        self.restore(next);
+            .saturating_add(Self::change_bytes(&change));
+        self.undo_stack.push(change);
+        let cursor = self.editor.cursor();
+        self.cursor = self.clamp_pos(self.from_kernel_cursor(cursor));
+        self.selection = None;
+        self.modified = true;
         true
     }
 
@@ -780,19 +895,7 @@ impl Document {
         let Some((start, end)) = self.selection_range() else {
             return false;
         };
-        if start.line == end.line {
-            let line = &mut self.lines[start.line];
-            let a = char_to_byte(line, start.col);
-            let b = char_to_byte(line, end.col);
-            line.replace_range(a..b, "");
-        } else {
-            let start_line = self.lines[start.line].clone();
-            let end_line = self.lines[end.line].clone();
-            let a = char_to_byte(&start_line, start.col);
-            let b = char_to_byte(&end_line, end.col);
-            let merged = format!("{}{}", &start_line[..a], &end_line[b..]);
-            self.lines.splice(start.line..=end.line, [merged]);
-        }
+        self.kernel_replace(start, end, "");
         self.cursor = start;
         self.selection = None;
         true
@@ -803,42 +906,25 @@ impl Document {
         if self.read_only || text.is_empty() {
             return;
         }
-        self.push_undo();
+        self.begin_change();
         self.insert_text_inner(text);
+        self.commit_change();
     }
 
-    /// 在已记录撤销快照的前提下插入文本并替换当前选区。
+    /// 在已开启撤销事务的前提下插入文本并替换当前选区。
     fn insert_text_inner(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.delete_selection_inner();
-        let parts: Vec<&str> = normalized.split('\n').collect();
-        let (line, col) = (self.cursor.line, self.cursor.col);
-        if parts.len() == 1 {
-            let cur = &mut self.lines[line];
-            let byte = char_to_byte(cur, col);
-            cur.insert_str(byte, parts[0]);
-            self.cursor.col = col + parts[0].chars().count();
-        } else {
-            let cur_line = self.lines[line].clone();
-            let byte = char_to_byte(&cur_line, col);
-            let prefix = &cur_line[..byte];
-            let suffix = &cur_line[byte..];
-            let mut new_lines = Vec::with_capacity(parts.len());
-            new_lines.push(format!("{prefix}{}", parts[0]));
-            for mid in &parts[1..parts.len() - 1] {
-                new_lines.push((*mid).to_string());
-            }
-            let last = parts[parts.len() - 1];
-            new_lines.push(format!("{last}{suffix}"));
-            let last_col = last.chars().count();
-            self.lines.splice(line..=line, new_lines);
-            self.cursor = Cursor::new(line + parts.len() - 1, last_col);
-        }
+        let (start, end) = match self.selection_range() {
+            Some((start, end)) => (start, end),
+            None => (self.cursor, self.cursor),
+        };
+        let new_cursor = self.kernel_replace(start, end, &normalized);
+        self.cursor = new_cursor;
         self.selection = None;
         self.modified = true;
     }
 
-    /// 用 `text` 替换指定范围（单次撤销快照），`text` 可以为空（等价于删除）。
+    /// 用 `text` 替换指定范围（单次撤销变更），`text` 可以为空（等价于删除）。
     /// 返回是否修改了文档。
     pub fn replace_range(&mut self, start: Cursor, end: Cursor, text: &str) -> bool {
         if self.read_only {
@@ -849,19 +935,17 @@ impl Document {
         if start > end || (start == end && text.is_empty()) {
             return false;
         }
-        self.push_undo();
-        self.cursor = start;
-        self.selection = Some(Selection::new(start, end));
-        if text.is_empty() {
-            self.delete_selection_inner();
-            self.modified = true;
-        } else {
-            self.insert_text_inner(text);
-        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.begin_change();
+        let new_cursor = self.kernel_replace(start, end, &normalized);
+        self.commit_change();
+        self.cursor = self.clamp_pos(new_cursor);
+        self.selection = None;
+        self.modified = true;
         true
     }
 
-    /// 整体替换文本行（单次撤销快照），用于“全部替换”等批量编辑。
+    /// 整体替换文本行（单次撤销变更），用于“全部替换”等批量编辑。
     /// 返回是否修改了文档。
     pub fn replace_lines(
         &mut self,
@@ -869,11 +953,15 @@ impl Document {
         cursor: Cursor,
         selection: Option<Selection>,
     ) -> bool {
-        if self.read_only || new_lines.is_empty() || self.lines == new_lines {
+        if self.read_only || new_lines.is_empty() || self.lines() == new_lines {
             return false;
         }
-        self.push_undo();
-        self.lines = new_lines;
+        let text = new_lines.join("\n");
+        let start = Cursor::new(0, 0);
+        let end = self.end_pos();
+        self.begin_change();
+        self.kernel_replace(start, end, &text);
+        self.commit_change();
         self.cursor = self.clamp_pos(cursor);
         self.selection = selection;
         self.modified = true;
@@ -885,7 +973,7 @@ impl Document {
         if self.read_only {
             return;
         }
-        let line_text = self.line(self.cursor.line).to_string();
+        let line_text = self.line(self.cursor.line);
         let chars: Vec<char> = line_text.chars().collect();
         let col = self.cursor.col.min(chars.len());
         let before: String = chars[..col].iter().collect();
@@ -928,10 +1016,11 @@ impl Document {
         }
         if let Some((start, end)) = self.selection_range() {
             if start.line != end.line {
-                self.push_undo();
+                self.begin_change();
                 for line in start.line..=end.line {
-                    self.lines[line].insert_str(0, "    ");
+                    self.kernel_replace(Cursor::new(line, 0), Cursor::new(line, 0), "    ");
                 }
+                self.commit_change();
                 self.cursor = Cursor::new(end.line, end.col + 4);
                 self.selection = Some(Selection::new(
                     Cursor::new(start.line, start.col + 4),
@@ -941,7 +1030,7 @@ impl Document {
                 return;
             }
         }
-        let line_text = self.line(self.cursor.line).to_string();
+        let line_text = self.line(self.cursor.line);
         let prefix = prefix_units(&line_text, TAB_SIZE);
         let col = self.cursor.col.min(prefix.len() - 1);
         let units = prefix[col];
@@ -959,10 +1048,11 @@ impl Document {
             Some((start, end)) if start.line != end.line => (start.line, end.line),
             _ => (self.cursor.line, self.cursor.line),
         };
-        self.push_undo();
+        let last = last.min(self.line_count().saturating_sub(1));
+        self.begin_change();
         let mut removed_at_cursor = 0usize;
         for line in first..=last {
-            let text = self.lines[line].clone();
+            let text = self.line(line);
             let chars: Vec<char> = text.chars().collect();
             let mut remove = 0usize;
             if chars.first() == Some(&'\t') {
@@ -973,13 +1063,13 @@ impl Document {
                 }
             }
             if remove > 0 {
-                let byte = char_to_byte(&text, remove);
-                self.lines[line] = text[byte..].to_string();
+                self.kernel_replace(Cursor::new(line, 0), Cursor::new(line, remove), "");
             }
             if line == self.cursor.line {
                 removed_at_cursor = remove;
             }
         }
+        self.commit_change();
         self.cursor.col = self.cursor.col.saturating_sub(removed_at_cursor);
         self.selection = None;
         self.modified = true;
@@ -991,32 +1081,33 @@ impl Document {
             return false;
         }
         if self.selection_range().is_some() {
-            self.push_undo();
+            self.begin_change();
             self.delete_selection_inner();
+            self.commit_change();
             self.modified = true;
             return true;
         }
         let (line, col) = (self.cursor.line, self.cursor.col);
         if col > 0 {
-            self.push_undo();
-            let text = self.lines[line].clone();
-            let chars: Vec<char> = text.chars().collect();
-            let start_byte = char_to_byte(&text, col - 1);
-            let end_byte = char_to_byte(&text, col);
-            let mut new_line = String::with_capacity(text.len());
-            new_line.push_str(&text[..start_byte]);
-            new_line.push_str(&text[end_byte..]);
-            self.lines[line] = new_line;
+            self.begin_change();
+            self.kernel_replace(
+                Cursor::new(line, col - 1),
+                Cursor::new(line, col),
+                "",
+            );
+            self.commit_change();
             self.cursor.col = col - 1;
-            let _ = chars;
             self.modified = true;
             true
         } else if line > 0 {
-            self.push_undo();
             let prev_len = self.line_len(line - 1);
-            let cur = self.lines.remove(line);
-            let prev = &mut self.lines[line - 1];
-            prev.push_str(&cur);
+            self.begin_change();
+            self.kernel_replace(
+                Cursor::new(line - 1, prev_len),
+                Cursor::new(line, 0),
+                "",
+            );
+            self.commit_change();
             self.cursor = Cursor::new(line - 1, prev_len);
             self.modified = true;
             true
@@ -1031,28 +1122,24 @@ impl Document {
             return false;
         }
         if self.selection_range().is_some() {
-            self.push_undo();
+            self.begin_change();
             self.delete_selection_inner();
+            self.commit_change();
             self.modified = true;
             return true;
         }
         let (line, col) = (self.cursor.line, self.cursor.col);
         let len = self.line_len(line);
         if col < len {
-            self.push_undo();
-            let text = self.lines[line].clone();
-            let start_byte = char_to_byte(&text, col);
-            let end_byte = char_to_byte(&text, col + 1);
-            let mut new_line = String::with_capacity(text.len());
-            new_line.push_str(&text[..start_byte]);
-            new_line.push_str(&text[end_byte..]);
-            self.lines[line] = new_line;
+            self.begin_change();
+            self.kernel_replace(self.cursor, Cursor::new(line, col + 1), "");
+            self.commit_change();
             self.modified = true;
             true
-        } else if line + 1 < self.lines.len() {
-            self.push_undo();
-            let next = self.lines.remove(line + 1);
-            self.lines[line].push_str(&next);
+        } else if line + 1 < self.line_count() {
+            self.begin_change();
+            self.kernel_replace(Cursor::new(line, len), Cursor::new(line + 1, 0), "");
+            self.commit_change();
             self.modified = true;
             true
         } else {
@@ -1069,16 +1156,33 @@ impl Document {
             Some((start, end)) if start.line != end.line => (start.line, end.line),
             _ => (self.cursor.line, self.cursor.line),
         };
-        self.push_undo();
+        let total = self.line_count();
+        let first = first.min(total.saturating_sub(1));
+        let last = last.min(total.saturating_sub(1));
         let count = last - first + 1;
-        if count >= self.lines.len() {
-            self.lines = vec![String::new()];
+        self.begin_change();
+        if count >= total {
+            let end = self.end_pos();
+            self.kernel_replace(Cursor::new(0, 0), end, "");
+            self.cursor = Cursor::default();
+        } else if last + 1 < total {
+            self.kernel_replace(
+                Cursor::new(first, 0),
+                Cursor::new(last + 1, 0),
+                "",
+            );
+            self.cursor = Cursor::new(first, self.cursor.col);
+        } else {
+            let prev_len = self.line_len(first - 1);
+            let end = self.end_pos();
+            self.kernel_replace(Cursor::new(first - 1, prev_len), end, "");
+            self.cursor = Cursor::new(first - 1, self.cursor.col);
+        }
+        self.commit_change();
+        if count >= total {
             self.cursor = Cursor::default();
         } else {
-            self.lines.drain(first..=last);
-            let line = first.min(self.lines.len() - 1);
-            let col = self.cursor.col.min(self.line_len(line));
-            self.cursor = Cursor::new(line, col);
+            self.cursor = self.clamp_pos(self.cursor);
         }
         self.selection = None;
         self.modified = true;
@@ -1092,7 +1196,7 @@ impl Document {
                 if end.col == 0 && end.line > start.line {
                     last -= 1;
                 }
-                let last = last.min(self.lines.len().saturating_sub(1));
+                let last = last.min(self.line_count().saturating_sub(1));
                 (start.line.min(last), last)
             }
             None => (self.cursor.line, self.cursor.line),
@@ -1109,40 +1213,42 @@ impl Document {
             return false;
         };
         let (first, last) = self.target_line_range();
-        if first > last || last >= self.lines.len() {
+        let total = self.line_count();
+        if first > last || last >= total {
             return false;
         }
+        let snapshot = self.lines();
         let non_empty: Vec<usize> = (first..=last)
-            .filter(|&i| !self.lines[i].trim().is_empty())
+            .filter(|&i| !snapshot[i].trim().is_empty())
             .collect();
-        self.push_undo();
+        // 计算需要改写的行（行号, 新文本）。
+        let mut updates: Vec<(usize, String)> = Vec::new();
         match end_token {
             None => {
                 let all_commented = !non_empty.is_empty()
                     && non_empty.iter().all(|&i| {
-                        let ws = leading_ws_bytes(&self.lines[i]);
-                        self.lines[i][ws..].starts_with(start_token)
+                        let ws = leading_ws_bytes(&snapshot[i]);
+                        snapshot[i][ws..].starts_with(start_token)
                     });
                 for i in first..=last {
-                    if self.lines[i].trim().is_empty() {
+                    if snapshot[i].trim().is_empty() {
                         continue;
                     }
-                    let ws = leading_ws_bytes(&self.lines[i]);
-                    if all_commented {
-                        let rest = &self.lines[i][ws..];
+                    let ws = leading_ws_bytes(&snapshot[i]);
+                    let new_line = if all_commented {
+                        let rest = &snapshot[i][ws..];
                         let after = &rest[start_token.len()..];
                         let skip = usize::from(after.starts_with(' '));
-                        let line = format!("{}{}", &self.lines[i][..ws], &after[skip..]);
-                        self.lines[i] = line;
+                        format!("{}{}", &snapshot[i][..ws], &after[skip..])
                     } else {
-                        let line = format!(
+                        format!(
                             "{}{} {}",
-                            &self.lines[i][..ws],
+                            &snapshot[i][..ws],
                             start_token,
-                            &self.lines[i][ws..]
-                        );
-                        self.lines[i] = line;
-                    }
+                            &snapshot[i][ws..]
+                        )
+                    };
+                    updates.push((i, new_line));
                 }
             }
             Some(end_token) => {
@@ -1152,42 +1258,69 @@ impl Document {
                 let first_line = non_empty[0];
                 // `non_empty` 刚校验过非空：缺失时回退到首行，不恐慌。
                 let last_line = *non_empty.last().unwrap_or(first_line);
-                let fws = leading_ws_bytes(&self.lines[first_line]);
-                let lend = self.lines[last_line].trim_end().len();
-                let all_wrapped = self.lines[first_line][fws..].starts_with(start_token)
-                    && self.lines[last_line][..lend].ends_with(end_token);
+                let fws = leading_ws_bytes(&snapshot[first_line]);
+                let lend = snapshot[last_line].trim_end().len();
+                let all_wrapped = snapshot[first_line][fws..].starts_with(start_token)
+                    && snapshot[last_line][..lend].ends_with(end_token);
                 if all_wrapped {
-                    {
-                        let line = &self.lines[first_line];
-                        let ws = leading_ws_bytes(line);
-                        let after = &line[ws + start_token.len()..];
-                        let skip = usize::from(after.starts_with(' '));
-                        self.lines[first_line] = format!("{}{}", &line[..ws], &after[skip..]);
-                    }
-                    {
-                        let line = &self.lines[last_line];
+                    let line = &snapshot[first_line];
+                    let ws = leading_ws_bytes(line);
+                    let after = &line[ws + start_token.len()..];
+                    let skip = usize::from(after.starts_with(' '));
+                    let first_new = format!("{}{}", &line[..ws], &after[skip..]);
+                    if first_line == last_line {
+                        // 同一行同时去掉首尾标记，基于去掉首标记后的文本继续处理。
+                        let line = &first_new;
                         let end_byte = line.trim_end().len();
                         let before = &line[..end_byte];
                         let body = before.strip_suffix(end_token).unwrap_or(before);
                         let body = body.strip_suffix(' ').unwrap_or(body);
-                        self.lines[last_line] = format!("{}{}", body, &line[end_byte..]);
+                        updates.push((first_line, format!("{}{}", body, &line[end_byte..])));
+                    } else {
+                        updates.push((first_line, first_new));
+                        let line = &snapshot[last_line];
+                        let end_byte = line.trim_end().len();
+                        let before = &line[..end_byte];
+                        let body = before.strip_suffix(end_token).unwrap_or(before);
+                        let body = body.strip_suffix(' ').unwrap_or(body);
+                        updates.push((last_line, format!("{}{}", body, &line[end_byte..])));
                     }
                 } else {
-                    {
-                        let line = &self.lines[first_line];
-                        let ws = leading_ws_bytes(line);
-                        self.lines[first_line] =
-                            format!("{}{} {}", &line[..ws], start_token, &line[ws..]);
-                    }
-                    {
-                        let line = &self.lines[last_line];
+                    let line = &snapshot[first_line];
+                    let ws = leading_ws_bytes(line);
+                    if first_line == last_line {
+                        let with_start = format!("{}{} {}", &line[..ws], start_token, &line[ws..]);
+                        let end_byte = with_start.trim_end().len();
+                        updates.push((
+                            first_line,
+                            format!(
+                                "{} {}{}",
+                                &with_start[..end_byte],
+                                end_token,
+                                &with_start[end_byte..]
+                            ),
+                        ));
+                    } else {
+                        updates.push((
+                            first_line,
+                            format!("{}{} {}", &line[..ws], start_token, &line[ws..]),
+                        ));
+                        let line = &snapshot[last_line];
                         let end_byte = line.trim_end().len();
-                        self.lines[last_line] =
-                            format!("{} {}{}", &line[..end_byte], end_token, &line[end_byte..]);
+                        updates.push((
+                            last_line,
+                            format!("{} {}{}", &line[..end_byte], end_token, &line[end_byte..]),
+                        ));
                     }
                 }
             }
         }
+        self.begin_change();
+        for (line, new_text) in updates {
+            let old_len = snapshot[line].chars().count();
+            self.kernel_replace(Cursor::new(line, 0), Cursor::new(line, old_len), &new_text);
+        }
+        self.commit_change();
         self.cursor = self.clamp_pos(self.cursor);
         if let Some(sel) = self.selection {
             let anchor = self.clamp_pos(sel.anchor);
@@ -1209,13 +1342,22 @@ impl Document {
             return false;
         }
         let (first, last) = self.target_line_range();
-        if first > last || last >= self.lines.len() {
+        let total = self.line_count();
+        if first > last || last >= total {
             return false;
         }
-        self.push_undo();
-        let block: Vec<String> = self.lines[first..=last].to_vec();
-        let count = block.len();
-        self.lines.splice(last + 1..last + 1, block);
+        let snapshot = self.lines();
+        let block = snapshot[first..=last].join("\n");
+        let count = last - first + 1;
+        self.begin_change();
+        if last + 1 < total {
+            let pos = Cursor::new(last + 1, 0);
+            self.kernel_replace(pos, pos, &format!("{block}\n"));
+        } else {
+            let pos = self.end_pos();
+            self.kernel_replace(pos, pos, &format!("\n{block}"));
+        }
+        self.commit_change();
         if let Some(sel) = self.selection {
             let anchor = Cursor::new(sel.anchor.line + count, sel.anchor.col);
             let head = Cursor::new(sel.head.line + count, sel.head.col);
@@ -1234,24 +1376,53 @@ impl Document {
             return false;
         }
         let (first, last) = self.target_line_range();
-        if first > last || last >= self.lines.len() {
+        let total = self.line_count();
+        if first > last || last >= total {
             return false;
         }
         if dir < 0 {
             if first == 0 {
                 return false;
             }
-            self.push_undo();
-            let block: Vec<String> = self.lines.drain(first..=last).collect();
-            self.lines.splice(first - 1..first - 1, block);
+            let snapshot = self.lines();
+            let block = snapshot[first..=last].join("\n");
+            let prev = snapshot[first - 1].clone();
+            let start = Cursor::new(first - 1, 0);
+            let end = if last + 1 < total {
+                Cursor::new(last + 1, 0)
+            } else {
+                self.end_pos()
+            };
+            let replacement = if last + 1 < total {
+                format!("{block}\n{prev}\n")
+            } else {
+                format!("{block}\n{prev}")
+            };
+            self.begin_change();
+            self.kernel_replace(start, end, &replacement);
+            self.commit_change();
             self.shift_lines(first, last, -1);
         } else {
-            if last + 1 >= self.lines.len() {
+            if last + 1 >= total {
                 return false;
             }
-            self.push_undo();
-            let block: Vec<String> = self.lines.drain(first..=last).collect();
-            self.lines.splice(first + 1..first + 1, block);
+            let snapshot = self.lines();
+            let block = snapshot[first..=last].join("\n");
+            let next = snapshot[last + 1].clone();
+            let start = Cursor::new(first, 0);
+            let end = if last + 2 < total {
+                Cursor::new(last + 2, 0)
+            } else {
+                self.end_pos()
+            };
+            let replacement = if last + 2 < total {
+                format!("{next}\n{block}\n")
+            } else {
+                format!("{next}\n{block}")
+            };
+            self.begin_change();
+            self.kernel_replace(start, end, &replacement);
+            self.commit_change();
             self.shift_lines(first, last, 1);
         }
         self.cursor = self.clamp_pos(self.cursor);
@@ -1299,8 +1470,9 @@ impl Document {
         if self.read_only {
             return None;
         }
-        self.push_undo();
+        self.begin_change();
         self.delete_selection_inner();
+        self.commit_change();
         self.modified = true;
         Some(text)
     }
@@ -1365,7 +1537,7 @@ impl Document {
     /// 双击选中单词。
     pub fn select_word_at(&mut self, pos: Cursor) {
         let pos = self.clamp_pos(pos);
-        let line = self.line(pos.line).to_string();
+        let line = self.line(pos.line);
         let chars: Vec<char> = line.chars().collect();
         if chars.is_empty() {
             self.cursor = pos;
@@ -1402,7 +1574,7 @@ impl Document {
 
     /// 三击选中整行。
     pub fn select_line_at(&mut self, line: usize) {
-        let line = line.min(self.lines.len().saturating_sub(1));
+        let line = line.min(self.line_count().saturating_sub(1));
         let len = self.line_len(line);
         self.selection = Some(Selection::new(Cursor::new(line, 0), Cursor::new(line, len)));
         self.cursor = Cursor::new(line, len);
@@ -1448,7 +1620,7 @@ impl Document {
         }
         let (line, col) = (self.cursor.line, self.cursor.col);
         let pos = if by_word && col > 0 {
-            let col = Self::word_left_col(self.line(line), col);
+            let col = Self::word_left_col(&self.line(line), col);
             Cursor::new(line, col)
         } else if col > 0 {
             Cursor::new(line, col - 1)
@@ -1472,11 +1644,11 @@ impl Document {
         let (line, col) = (self.cursor.line, self.cursor.col);
         let len = self.line_len(line);
         let pos = if by_word && col < len {
-            let col = Self::word_right_col(self.line(line), col);
+            let col = Self::word_right_col(&self.line(line), col);
             Cursor::new(line, col)
         } else if col < len {
             Cursor::new(line, col + 1)
-        } else if line + 1 < self.lines.len() {
+        } else if line + 1 < self.line_count() {
             Cursor::new(line + 1, 0)
         } else {
             Cursor::new(line, len)
@@ -1493,7 +1665,7 @@ impl Document {
 
     /// 下移一行。
     pub fn move_down(&mut self, extend: bool) {
-        let line = (self.cursor.line + 1).min(self.lines.len().saturating_sub(1));
+        let line = (self.cursor.line + 1).min(self.line_count().saturating_sub(1));
         let col = self.cursor.col.min(self.line_len(line));
         self.set_cursor(Cursor::new(line, col), extend);
     }
@@ -1532,7 +1704,7 @@ impl Document {
     /// 翻页。`dir` 为 -1 向上、1 向下。
     pub fn move_page(&mut self, extend: bool, dir: i32, rows: usize) {
         let rows = rows.max(1);
-        let last = self.lines.len().saturating_sub(1);
+        let last = self.line_count().saturating_sub(1);
         let line = if dir < 0 {
             self.cursor.line.saturating_sub(rows)
         } else {
@@ -1555,7 +1727,7 @@ mod tests {
     fn 换行与_eol_规范化() {
         let d = doc("a\r\nb\r\n");
         assert_eq!(d.eol, Eol::CrLf);
-        assert_eq!(d.lines, vec!["a", "b", ""]);
+        assert_eq!(d.lines(), vec!["a", "b", ""]);
         assert_eq!(d.to_text(), "a\r\nb\r\n");
         let d = doc("a\nb");
         assert_eq!(d.eol, Eol::Lf);
@@ -1580,13 +1752,13 @@ mod tests {
         let mut d = doc("abcd\nefgh");
         d.set_cursor(Cursor::new(0, 2), false);
         d.insert_text("X\nY");
-        assert_eq!(d.lines, vec!["abX", "Ycd", "efgh"]);
+        assert_eq!(d.lines(), vec!["abX", "Ycd", "efgh"]);
         assert_eq!(d.cursor, Cursor::new(1, 1));
         // 选中 "bX\nYc" 并删除
         d.selection = Some(Selection::new(Cursor::new(0, 1), Cursor::new(1, 2)));
         assert_eq!(d.selected_text().unwrap(), "bX\nYc");
         assert!(d.backspace());
-        assert_eq!(d.lines, vec!["ad", "efgh"]);
+        assert_eq!(d.lines(), vec!["ad", "efgh"]);
         assert_eq!(d.cursor, Cursor::new(0, 1));
     }
 
@@ -1595,13 +1767,13 @@ mod tests {
         let mut d = doc("fn main() {");
         d.set_cursor(Cursor::new(0, 11), false);
         d.insert_newline();
-        assert_eq!(d.lines, vec!["fn main() {", "    "]);
+        assert_eq!(d.lines(), vec!["fn main() {", "    "]);
         assert_eq!(d.cursor, Cursor::new(1, 4));
 
         let mut d = doc("fn main() {}");
         d.set_cursor(Cursor::new(0, 11), false);
         d.insert_newline();
-        assert_eq!(d.lines, vec!["fn main() {", "    ", "}"]);
+        assert_eq!(d.lines(), vec!["fn main() {", "    ", "}"]);
         assert_eq!(d.cursor, Cursor::new(1, 4));
     }
 
@@ -1655,12 +1827,12 @@ mod tests {
         let mut d = doc("one\ntwo\nthree");
         d.set_cursor(Cursor::new(1, 1), false);
         d.delete_line();
-        assert_eq!(d.lines, vec!["one", "three"]);
+        assert_eq!(d.lines(), vec!["one", "three"]);
         assert_eq!(d.cursor, Cursor::new(1, 1));
         d.select_all();
         let cut = d.cut().unwrap();
         assert_eq!(cut, "one\nthree");
-        assert_eq!(d.lines, vec![""]);
+        assert_eq!(d.lines(), vec![""]);
         assert_eq!(d.cursor, Cursor::new(0, 0));
     }
 
@@ -1682,7 +1854,7 @@ mod tests {
         // 整体替换行只记一次撤销
         let new_lines = vec!["a".to_string(), "b".to_string()];
         assert!(d.replace_lines(new_lines.clone(), Cursor::new(0, 1), None));
-        assert_eq!(d.lines, new_lines);
+        assert_eq!(d.lines(), new_lines);
         assert!(d.undo());
         assert_eq!(d.line(0), "hello WenCode");
     }
@@ -1714,13 +1886,13 @@ mod tests {
         let mut d = doc("a\nb\nc");
         d.set_cursor(Cursor::new(0, 0), false);
         assert!(d.duplicate_lines());
-        assert_eq!(d.lines, vec!["a", "a", "b", "c"]);
+        assert_eq!(d.lines(), vec!["a", "a", "b", "c"]);
         assert_eq!(d.cursor, Cursor::new(1, 0));
         assert!(d.move_lines(1));
-        assert_eq!(d.lines, vec!["a", "b", "a", "c"]);
+        assert_eq!(d.lines(), vec!["a", "b", "a", "c"]);
         assert_eq!(d.cursor, Cursor::new(2, 0));
         assert!(d.move_lines(-1));
-        assert_eq!(d.lines, vec!["a", "a", "b", "c"]);
+        assert_eq!(d.lines(), vec!["a", "a", "b", "c"]);
         assert_eq!(d.cursor, Cursor::new(1, 0));
         d.set_cursor(Cursor::new(0, 0), false);
         assert!(!d.move_lines(-1));

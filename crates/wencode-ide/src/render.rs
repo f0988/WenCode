@@ -1436,7 +1436,7 @@ fn draw_editor_content(painter: &Painter, app: &IdeApp) {
         return;
     }
     let geo = app.editor_geometry();
-    let total = tab.doc.lines.len();
+    let total = tab.doc.line_count();
     let first = geo.first_line.min(total.saturating_sub(1));
     let last = (first + geo.visible_lines + 1).min(total);
     let selection = tab.doc.selection_range();
@@ -1453,7 +1453,7 @@ fn draw_editor_content(painter: &Painter, app: &IdeApp) {
             continue;
         }
         let line_text = tab.doc.line(line_idx);
-        let prefix = prefix_units(line_text, TAB_SIZE);
+        let prefix = prefix_units(&line_text, TAB_SIZE);
         let char_count = prefix.len().saturating_sub(1);
 
         // 当前行高亮
@@ -1715,7 +1715,7 @@ fn draw_minimap(
 ) {
     let clip = painter.with_clip_rect(er(m));
     fill(&clip, m, EDITOR_BG);
-    let total = tab.doc.lines.len();
+    let total = tab.doc.line_count();
     if total == 0 || m.h < 8.0 {
         return;
     }
