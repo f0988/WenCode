@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::commands::{filter_commands, fuzzy_match, menu_index, menus, CommandId, MenuEntry};
 use crate::app_find::{compute_find_matches, parse_goto};
 use crate::document::{
-    char_to_byte, col_at_units, is_word_char, prefix_units, Cursor, Document, Eol, Language,
+    char_to_byte, col_at_units, prefix_units, Cursor, Document, Eol, Language,
     Selection,
 };
 use crate::host_link::{HostIn, HostLink};

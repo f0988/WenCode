@@ -1548,7 +1548,7 @@ fn draw_editor_content(painter: &Painter, app: &IdeApp) {
             tab,
             line_idx,
             y,
-            line_text,
+            &line_text,
             &prefix,
             app.editor_font_size(),
         );
