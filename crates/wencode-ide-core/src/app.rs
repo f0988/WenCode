@@ -14,6 +14,7 @@ use crate::document::{
 use crate::host_link::{HostIn, HostLink};
 use crate::layout::*;
 use crate::syntax::HighlightCache;
+use crate::terminal::{TerminalState, TerminalStatus};
 use crate::theme::*;
 use crate::workspace::{search_workspace, strip_verbatim, TreeRow, Workspace};
 
@@ -282,6 +283,42 @@ pub enum ToastKind {
     Error,
 }
 
+/// 终端右键上下文菜单动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TerminalMenuAction {
+    /// 复制当前选区文本。
+    Copy,
+    /// 请求平台层读取剪贴板并粘贴到终端。
+    Paste,
+    /// 选中当前可见终端内容。
+    SelectAll,
+    /// 清除文本选区。
+    ClearSelection,
+}
+
+/// 终端右键上下文菜单的弹出位置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerminalContextMenu {
+    /// 弹出锚点 x。
+    pub x: f32,
+    /// 弹出锚点 y。
+    pub y: f32,
+}
+
+/// 终端右键菜单宽度。
+pub const TERMINAL_MENU_WIDTH: f32 = 184.0;
+/// 终端右键菜单单项高度。
+pub const TERMINAL_MENU_ITEM_HEIGHT: f32 = 26.0;
+/// 终端右键菜单内边距。
+pub const TERMINAL_MENU_PADDING: f32 = 4.0;
+/// 终端右键菜单项顺序。
+pub const TERMINAL_MENU_ACTIONS: [TerminalMenuAction; 4] = [
+    TerminalMenuAction::Copy,
+    TerminalMenuAction::Paste,
+    TerminalMenuAction::SelectAll,
+    TerminalMenuAction::ClearSelection,
+];
+
 /// 鼠标命中目标。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
@@ -404,6 +441,8 @@ pub enum Hit {
     SidebarBody,
     /// 模态遮罩（点击关闭浮层）。
     Overlay,
+    /// 终端右键菜单项。
+    TerminalMenuItem(TerminalMenuAction),
 }
 
 impl Hit {
@@ -449,7 +488,8 @@ impl Hit {
             | Hit::WelcomeAction(_)
             | Hit::ConfirmButton(_)
             | Hit::Breadcrumb
-            | Hit::Minimap => CursorKind::PointingHand,
+            | Hit::Minimap
+            | Hit::TerminalMenuItem(_) => CursorKind::PointingHand,
             _ => CursorKind::Default,
         }
     }
@@ -462,6 +502,11 @@ pub enum DragState {
     Select {
         /// 拖选锚点。
         anchor: Cursor,
+    },
+    /// 终端中拖选文本。
+    TerminalSelect {
+        /// 选区锚点 `(行, 列)`。
+        anchor: (usize, usize),
     },
     /// 拖动编辑器滚动条。
     Scrollbar {
@@ -489,6 +534,8 @@ pub enum DragState {
 pub enum Effect {
     /// 写入剪贴板。
     SetClipboard(String),
+    /// 请求平台层读取系统剪贴板并粘贴（egui 随后会回传 Paste 事件）。
+    RequestPaste,
     /// 弹出“打开文件”对话框。
     RequestOpenFile,
     /// 弹出“打开文件夹”对话框。
@@ -503,6 +550,24 @@ pub enum Effect {
     ToggleMaximizeWindow,
     /// 向扩展宿主 / Webview 宿主发送一帧 JSON-RPC 请求（已含 `Content-Length` 头）。
     HostSend(Vec<u8>),
+    /// 启动终端 PTY 进程。
+    TerminalSpawn {
+        /// 初始列数。
+        cols: u16,
+        /// 初始行数。
+        rows: u16,
+        /// 工作目录。
+        cwd: Option<PathBuf>,
+    },
+    /// 向终端 PTY 写入用户输入（或应答字节）。
+    TerminalWrite(Vec<u8>),
+    /// 终端尺寸变化，需要调整 PTY 窗口大小。
+    TerminalResize {
+        /// 新列数。
+        cols: u16,
+        /// 新行数。
+        rows: u16,
+    },
     /// 退出应用。
     Exit,
 }
@@ -579,6 +644,12 @@ pub enum InputEvent {
         /// 单调递增毫秒数。
         now_ms: u64,
     },
+    /// 终端 PTY 输出字节。
+    TerminalOutput(Vec<u8>),
+    /// 终端进程退出（可选退出码）。
+    TerminalExited(Option<i32>),
+    /// 终端启动 / 通信错误。
+    TerminalError(String),
 }
 
 // ------------------------------------------------------------------ 状态结构
@@ -917,6 +988,10 @@ pub struct IdeApp {
     pub chord_k: bool,
     /// 扩展宿主桥接状态（JSON-RPC 2.0：请求序号、待回计数、宿主能力摘要）。
     pub host: HostLink,
+    /// 集成终端状态。
+    pub terminal: TerminalState,
+    /// 终端右键上下文菜单（None 表示未打开）。
+    pub terminal_menu: Option<TerminalContextMenu>,
     base_char_width: f32,
     base_line_height: f32,
     untitled_counter: u32,
@@ -966,6 +1041,8 @@ impl IdeApp {
             closed_tabs: Vec::new(),
             chord_k: false,
             host: HostLink::new(),
+            terminal: TerminalState::new(),
+            terminal_menu: None,
             base_char_width: 8.0,
             base_line_height: EDITOR_LINE_HEIGHT,
             untitled_counter: 0,
@@ -1484,6 +1561,15 @@ impl IdeApp {
             }
             return Hit::Overlay;
         }
+        // 终端右键菜单（模态）：命中菜单项或遮罩。
+        if self.terminal_menu.is_some() {
+            for (action, r) in self.terminal_menu_items() {
+                if r.contains(x, y) {
+                    return Hit::TerminalMenuItem(action);
+                }
+            }
+            return Hit::Overlay;
+        }
 
         // 2) 标题栏
         let tb = self.layout.title_bar;
@@ -1735,6 +1821,351 @@ impl IdeApp {
         Hit::None
     }
 
+    // ------------------------------------------------------------ 集成终端
+
+    /// 终端正文字号（随编辑器缩放）。
+    pub fn terminal_font_size(&self) -> f32 {
+        TERMINAL_FONT_SIZE * self.zoom
+    }
+
+    /// 终端行高（随编辑器缩放）。
+    pub fn terminal_line_height(&self) -> f32 {
+        TERMINAL_LINE_HEIGHT * self.zoom
+    }
+
+    /// 终端等宽字符宽度（按字号比例换算）。
+    pub fn terminal_char_width(&self) -> f32 {
+        self.char_width * (TERMINAL_FONT_SIZE / EDITOR_FONT_SIZE)
+    }
+
+    /// 终端正文矩形（仅当底部面板显示终端标签时）。
+    pub fn terminal_body_rect(&self) -> Option<Rect> {
+        if !self.panel_visible || self.panel_tab != PanelTab::Terminal {
+            return None;
+        }
+        let panel = self.layout.panel?;
+        let header = self.layout.panel_header;
+        let body = Rect::new(
+            panel.x,
+            header.bottom(),
+            panel.w,
+            (panel.bottom() - header.bottom()).max(0.0),
+        );
+        if body.w < 40.0 || body.h < 20.0 {
+            None
+        } else {
+            Some(body)
+        }
+    }
+
+    fn terminal_grid_for_body(&self, body: Rect) -> (u16, u16) {
+        let char_w = self.terminal_char_width().max(1.0);
+        let line_h = self.terminal_line_height().max(1.0);
+        let usable_w = (body.w - TERMINAL_PAD_X * 2.0).max(char_w);
+        let usable_h = (body.h - TERMINAL_PAD_Y * 2.0).max(line_h);
+        let cols = (usable_w / char_w).floor().clamp(20.0, 400.0) as u16;
+        let rows = (usable_h / line_h).floor().clamp(3.0, 200.0) as u16;
+        (cols, rows)
+    }
+
+    /// 把屏幕坐标换算为终端视口内的单元格 `(行, 列)`；超出网格时夹取到边缘。
+    fn terminal_cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let body = self.terminal_body_rect()?;
+        let rows = self.terminal.emulator.visible_rows();
+        if rows.is_empty() {
+            return None;
+        }
+        let char_w = self.terminal_char_width().max(1.0);
+        let line_h = self.terminal_line_height().max(1.0);
+        let ox = body.x + TERMINAL_PAD_X;
+        let oy = body.y + TERMINAL_PAD_Y;
+        let row = ((y - oy) / line_h).floor();
+        let row = row.clamp(0.0, (rows.len() - 1) as f32) as usize;
+        let cols = rows[row].len().max(1);
+        let col = ((x - ox) / char_w).floor();
+        let col = col.clamp(0.0, (cols - 1) as f32) as usize;
+        Some((row, col))
+    }
+
+    /// 终端右键菜单的矩形与各菜单项矩形（已夹取在窗口范围内）。
+    fn terminal_menu_layout(
+        &self,
+    ) -> Option<(
+        Rect,
+        [(TerminalMenuAction, Rect); TERMINAL_MENU_ACTIONS.len()],
+    )> {
+        let menu = self.terminal_menu?;
+        let height = TERMINAL_MENU_PADDING * 2.0
+            + TERMINAL_MENU_ACTIONS.len() as f32 * TERMINAL_MENU_ITEM_HEIGHT;
+        let x = menu.x.clamp(0.0, (self.width - TERMINAL_MENU_WIDTH).max(0.0));
+        let y = menu.y.clamp(0.0, (self.height - height).max(0.0));
+        let rect = Rect::new(x, y, TERMINAL_MENU_WIDTH, height);
+        let items = std::array::from_fn(|i| {
+            let r = Rect::new(
+                x + TERMINAL_MENU_PADDING,
+                y + TERMINAL_MENU_PADDING + i as f32 * TERMINAL_MENU_ITEM_HEIGHT,
+                TERMINAL_MENU_WIDTH - TERMINAL_MENU_PADDING * 2.0,
+                TERMINAL_MENU_ITEM_HEIGHT,
+            );
+            (TERMINAL_MENU_ACTIONS[i], r)
+        });
+        Some((rect, items))
+    }
+
+    /// 当前终端右键菜单的外框矩形（未打开时为 None）。
+    pub fn terminal_menu_rect(&self) -> Option<Rect> {
+        self.terminal_menu_layout().map(|(rect, _)| rect)
+    }
+
+    /// 当前终端右键菜单各项的矩形（未打开时为空）。
+    pub fn terminal_menu_items(&self) -> Vec<(TerminalMenuAction, Rect)> {
+        self.terminal_menu_layout()
+            .map(|(_, items)| items.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// 指定菜单动作当前是否可用。
+    pub fn terminal_menu_enabled(&self, action: TerminalMenuAction) -> bool {
+        match action {
+            TerminalMenuAction::Copy | TerminalMenuAction::ClearSelection => {
+                !self.terminal.selected_text.is_empty()
+            }
+            TerminalMenuAction::Paste => self.terminal.is_running(),
+            TerminalMenuAction::SelectAll => self
+                .terminal
+                .emulator
+                .visible_rows()
+                .iter()
+                .any(|row| row.iter().any(|cell| cell.ch != ' ' && cell.ch != '\0')),
+        }
+    }
+
+    /// 执行终端右键菜单动作；副作用写入 `effects`。
+    fn apply_terminal_menu_action(
+        &mut self,
+        action: TerminalMenuAction,
+        effects: &mut Vec<Effect>,
+    ) {
+        match action {
+            TerminalMenuAction::Copy => {
+                if !self.terminal.selected_text.is_empty() {
+                    effects.push(Effect::SetClipboard(self.terminal.selected_text.clone()));
+                }
+            }
+            TerminalMenuAction::Paste => {
+                if self.terminal.is_running() {
+                    effects.push(Effect::RequestPaste);
+                }
+            }
+            TerminalMenuAction::SelectAll => {
+                let rows = self.terminal.emulator.visible_rows();
+                if let Some(last_row) = rows
+                    .iter()
+                    .rposition(|row| row.iter().any(|cell| cell.ch != ' ' && cell.ch != '\0'))
+                {
+                    let last_col = rows[last_row].len().saturating_sub(1);
+                    self.terminal.set_selection((0, 0), (last_row, last_col));
+                }
+            }
+            TerminalMenuAction::ClearSelection => {
+                self.terminal.clear_selection();
+            }
+        }
+    }
+
+    /// 终端当前是否应独占键盘输入。
+    fn terminal_captures_keyboard(&self) -> bool {
+        self.terminal.focused && self.terminal_body_rect().is_some()
+    }
+
+    /// 根据当前面板布局同步终端尺寸；首次显示终端时请求平台层启动 PTY。
+    fn sync_terminal(&mut self, effects: &mut Vec<Effect>) {
+        let Some(body) = self.terminal_body_rect() else {
+            self.terminal.focused = false;
+            self.terminal_menu = None;
+            return;
+        };
+        let (cols, rows) = self.terminal_grid_for_body(body);
+        match self.terminal.status {
+            TerminalStatus::NotStarted => {
+                self.terminal.cols = cols;
+                self.terminal.rows = rows;
+                self.terminal
+                    .emulator
+                    .resize(cols as usize, rows as usize);
+                self.terminal.status = TerminalStatus::Running;
+                let cwd = self.workspace.as_ref().map(|w| w.root.clone());
+                effects.push(Effect::TerminalSpawn { cols, rows, cwd });
+            }
+            TerminalStatus::Running => {
+                if cols != self.terminal.cols || rows != self.terminal.rows {
+                    self.terminal.cols = cols;
+                    self.terminal.rows = rows;
+                    self.terminal
+                        .emulator
+                        .resize(cols as usize, rows as usize);
+                    self.terminal.clear_selection();
+                    effects.push(Effect::TerminalResize { cols, rows });
+                }
+            }
+            TerminalStatus::Exited(_) | TerminalStatus::Failed(_) => {}
+        }
+    }
+
+    fn handle_terminal_key(&mut self, key: Key, modifiers: Modifiers) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        // 终端聚焦时仍保留少数全局快捷键。
+        if modifiers.ctrl && !modifiers.alt && key == Key::Backquote {
+            return self.execute_command(CommandId::ToggleTerminal);
+        }
+        if key == Key::F11 {
+            return self.execute_command(CommandId::ToggleFullScreen);
+        }
+        if key == Key::F1
+            || (modifiers.ctrl
+                && modifiers.shift
+                && matches!(key, Key::Letter('P')))
+        {
+            self.open_palette(PaletteMode::Commands);
+            return effects;
+        }
+
+        // 进程未运行：Enter 重新启动终端，其余按键消费掉。
+        if !self.terminal.is_running() {
+            if key == Key::Enter {
+                self.terminal.emulator.reset();
+                self.terminal.status = TerminalStatus::NotStarted;
+                self.terminal.focused = true;
+                self.terminal.clear_selection();
+            }
+            return effects;
+        }
+
+        // Ctrl+C / Ctrl+Shift+C：有选区时复制，无选区时 Ctrl+C 仍发送中断信号。
+        if modifiers.ctrl && !modifiers.alt && key == Key::Letter('C') {
+            if !self.terminal.selected_text.is_empty() {
+                let text = self.terminal.selected_text.clone();
+                effects.push(Effect::SetClipboard(text));
+                return effects;
+            }
+            if modifiers.shift {
+                // Ctrl+Shift+C 在无选区时保持静默，避免向 shell 发送 SIGINT。
+                return effects;
+            }
+        }
+
+        // Shift+PageUp / PageDown 浏览滚动历史，不发给 shell。
+        if modifiers.shift && matches!(key, Key::PageUp | Key::PageDown) {
+            let step = (self.terminal.rows as usize / 2).max(1);
+            if key == Key::PageUp {
+                self.terminal.emulator.scroll_view_up(step);
+            } else {
+                self.terminal.emulator.scroll_view_down(step);
+            }
+            self.terminal.clear_selection();
+            return effects;
+        }
+
+        let ctrl = modifiers.ctrl;
+        let shift = modifiers.shift;
+        let alt = modifiers.alt;
+        let app_cursor = self.terminal.emulator.app_cursor_keys();
+        let mod_code = 1 + (shift as u8) + ((alt as u8) << 1) + ((ctrl as u8) << 2);
+
+        let mut out: Vec<u8> = Vec::new();
+        match key {
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+                let final_byte = match key {
+                    Key::Up => b'A',
+                    Key::Down => b'B',
+                    Key::Right => b'C',
+                    Key::Left => b'D',
+                    Key::Home => b'H',
+                    _ => b'F',
+                };
+                if ctrl || shift || alt {
+                    let seq = format!("\x1b[1;{}{}", mod_code, final_byte as char);
+                    out.extend_from_slice(seq.as_bytes());
+                } else if app_cursor {
+                    out.extend_from_slice(&[0x1b, b'O', final_byte]);
+                } else {
+                    out.extend_from_slice(&[0x1b, b'[', final_byte]);
+                }
+            }
+            Key::Enter => {
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(b'\r');
+            }
+            Key::Backspace => {
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(0x7f);
+            }
+            Key::Tab => {
+                if shift {
+                    out.extend_from_slice(b"\x1b[Z");
+                } else {
+                    if alt {
+                        out.push(0x1b);
+                    }
+                    out.push(b'\t');
+                }
+            }
+            Key::Escape => out.push(0x1b),
+            Key::Delete => {
+                if ctrl || shift || alt {
+                    let seq = format!("\x1b[3;{}~", mod_code);
+                    out.extend_from_slice(seq.as_bytes());
+                } else {
+                    out.extend_from_slice(b"\x1b[3~");
+                }
+            }
+            Key::PageUp => {
+                if ctrl || alt {
+                    let seq = format!("\x1b[5;{}~", mod_code);
+                    out.extend_from_slice(seq.as_bytes());
+                } else {
+                    out.extend_from_slice(b"\x1b[5~");
+                }
+            }
+            Key::PageDown => {
+                if ctrl || alt {
+                    let seq = format!("\x1b[6;{}~", mod_code);
+                    out.extend_from_slice(seq.as_bytes());
+                } else {
+                    out.extend_from_slice(b"\x1b[6~");
+                }
+            }
+            Key::F3 => out.extend_from_slice(b"\x1bOR"),
+            Key::F5 => out.extend_from_slice(b"\x1b[15~"),
+            Key::Letter(ch) => {
+                if ctrl {
+                    if alt {
+                        out.push(0x1b);
+                    }
+                    let code = (ch.to_ascii_uppercase() as u8) & 0x1f;
+                    out.push(code);
+                } else if alt {
+                    out.push(0x1b);
+                    out.push(ch.to_ascii_lowercase() as u8);
+                } else {
+                    out.push(ch as u8);
+                }
+            }
+            Key::Slash if ctrl && !alt => out.push(0x1f),
+            _ => {}
+        }
+        if !out.is_empty() {
+            self.terminal.emulator.scroll_to_bottom();
+            self.terminal.clear_selection();
+            effects.push(Effect::TerminalWrite(out));
+        }
+        effects
+    }
+
     // ------------------------------------------------------------ 事件入口
 
     /// 处理一个输入事件，返回需要平台层执行的副作用。
@@ -1790,16 +2221,78 @@ impl IdeApp {
                 effects.extend(self.handle_text(&text));
             }
             InputEvent::Paste(text) => {
-                self.handle_paste(&text);
+                self.terminal_menu = None;
+                let modal = self.about_visible
+                    || self.confirm.is_some()
+                    || self.menu_open.is_some()
+                    || self.palette.is_some();
+                if !modal && self.terminal_captures_keyboard() {
+                    if self.terminal.is_running() && !text.is_empty() {
+                        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                        let bytes = if self.terminal.emulator.bracketed_paste() {
+                            let mut buf = Vec::with_capacity(normalized.len() + 12);
+                            buf.extend_from_slice(b"\x1b[200~");
+                            buf.extend_from_slice(normalized.as_bytes());
+                            buf.extend_from_slice(b"\x1b[201~");
+                            buf
+                        } else {
+                            normalized.into_bytes()
+                        };
+                        self.terminal.emulator.scroll_to_bottom();
+                        self.terminal.clear_selection();
+                        effects.push(Effect::TerminalWrite(bytes));
+                    }
+                } else {
+                    self.handle_paste(&text);
+                }
+            }
+            InputEvent::TerminalOutput(bytes) => {
+                let replies = self.terminal.emulator.feed(&bytes);
+                // 新输出会移动甚至挤掉历史行，选区坐标不再可信；拖动选择期间暂时保留。
+                if !matches!(self.drag, Some(DragState::TerminalSelect { .. })) {
+                    self.terminal.clear_selection();
+                }
+                if !replies.is_empty() {
+                    effects.push(Effect::TerminalWrite(replies));
+                }
+            }
+            InputEvent::TerminalExited(code) => {
+                if matches!(self.terminal.status, TerminalStatus::Running) {
+                    self.terminal.status = TerminalStatus::Exited(code);
+                    let detail = match code {
+                        Some(c) => format!("退出码 {c}"),
+                        None => "未知状态".to_string(),
+                    };
+                    let notice =
+                        format!("\r\n[终端进程已退出（{detail}）。按 Enter 重新启动终端]\r\n");
+                    let _ = self.terminal.emulator.feed(notice.as_bytes());
+                    self.log(format!("[终端] 进程已退出（{detail}）"));
+                }
+            }
+            InputEvent::TerminalError(msg) => {
+                self.terminal.status = TerminalStatus::Failed(msg.clone());
+                let notice = format!("\r\n[终端错误：{msg}]\r\n");
+                let _ = self.terminal.emulator.feed(notice.as_bytes());
+                self.log(format!("[终端] {msg}"));
+                self.toast_error(format!("终端错误：{msg}"));
             }
             InputEvent::Tick { now_ms } => {
                 let (e, _) = self.tick(now_ms);
                 effects.extend(e);
+                // 鼠标停在终端上下边缘不动时，由 Tick 持续驱动拖选自动滚动。
+                if matches!(self.drag, Some(DragState::TerminalSelect { .. })) {
+                    let (x, y) = self.cursor_pos;
+                    if let Some(drag) = self.drag.clone() {
+                        self.handle_drag_move(x, y, &drag);
+                    }
+                }
+                self.sync_terminal(&mut effects);
                 return effects;
             }
         }
         self.relayout();
         self.clamp_scrolls();
+        self.sync_terminal(&mut effects);
         effects
     }
 
@@ -1839,6 +2332,50 @@ impl IdeApp {
                 let ratio = ((y - track_y - grab) / travel).clamp(0.0, 1.0);
                 self.tabs[idx].scroll_y = ratio * max_scroll;
             }
+            DragState::TerminalSelect { anchor } => {
+                let Some(body) = self.terminal_body_rect() else {
+                    return;
+                };
+                let line_h = self.terminal_line_height().max(1.0);
+                let row_count = self.terminal.emulator.visible_rows().len().max(1);
+                let edge = 4.0;
+                let focus = self.terminal_cell_at(x, y);
+                let mut anchor = *anchor;
+
+                if y < body.y + edge {
+                    // 拖到终端上边缘：向上回滚历史，并把锚点行同步下移以保持指向同一内容。
+                    let over = (body.y + edge - y).max(0.0);
+                    let steps = (1.0 + (over / line_h).floor()).clamp(1.0, 4.0) as usize;
+                    let scrolled = self.terminal.emulator.scroll_view_up(steps);
+                    if scrolled > 0 {
+                        anchor.0 = (anchor.0 + scrolled).min(row_count - 1);
+                        if let Some(mut f) = focus {
+                            f.0 = 0;
+                            self.terminal.set_selection(anchor, f);
+                        }
+                        self.drag = Some(DragState::TerminalSelect { anchor });
+                    } else if let Some(f) = focus {
+                        self.terminal.set_selection(anchor, f);
+                    }
+                } else if y > body.bottom() - edge {
+                    // 拖到终端下边缘：向下回滚，并把锚点行同步上移。
+                    let over = (y - (body.bottom() - edge)).max(0.0);
+                    let steps = (1.0 + (over / line_h).floor()).clamp(1.0, 4.0) as usize;
+                    let scrolled = self.terminal.emulator.scroll_view_down(steps);
+                    if scrolled > 0 {
+                        anchor.0 = anchor.0.saturating_sub(scrolled);
+                        if let Some(mut f) = focus {
+                            f.0 = row_count - 1;
+                            self.terminal.set_selection(anchor, f);
+                        }
+                        self.drag = Some(DragState::TerminalSelect { anchor });
+                    } else if let Some(f) = focus {
+                        self.terminal.set_selection(anchor, f);
+                    }
+                } else if let Some(f) = focus {
+                    self.terminal.set_selection(anchor, f);
+                }
+            }
             DragState::SidebarResize => {
                 self.sidebar_width = (x - ACTIVITY_BAR_WIDTH).max(SIDEBAR_MIN_WIDTH);
                 self.relayout();
@@ -1871,8 +2408,26 @@ impl IdeApp {
     }
 
     fn handle_wheel(&mut self, x: f32, y: f32, delta_y: f32, delta_x: f32, modifiers: Modifiers) {
+        if self.terminal_menu.is_some() {
+            self.terminal_menu = None;
+            return;
+        }
         if self.about_visible || self.confirm.is_some() || self.palette.is_some() || self.menu_open.is_some() {
             return;
+        }
+        if let Some(body) = self.terminal_body_rect() {
+            if body.contains(x, y) {
+                let line_h = self.terminal_line_height().max(1.0);
+                let lines = ((delta_y.abs() / line_h).ceil() as usize).max(1);
+                if delta_y > 0.0 {
+                    self.terminal.emulator.scroll_view_up(lines);
+                } else if delta_y < 0.0 {
+                    self.terminal.emulator.scroll_view_down(lines);
+                }
+                // 滚动会改变视口内容，旧选区不再对应原来的行。
+                self.terminal.clear_selection();
+                return;
+            }
         }
         if let Some(sidebar) = self.layout.sidebar {
             if sidebar.contains(x, y) {
@@ -1935,6 +2490,28 @@ impl IdeApp {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         if button == MouseButton::Right {
+            // 右键打开终端上下文菜单（保留当前选区）。
+            let modal = self.about_visible
+                || self.confirm.is_some()
+                || self.palette.is_some()
+                || self.menu_open.is_some();
+            if modal {
+                self.terminal_menu = None;
+                return effects;
+            }
+            let on_terminal = self
+                .terminal_body_rect()
+                .map(|body| body.contains(x, y))
+                .unwrap_or(false);
+            if on_terminal {
+                self.terminal.focused = true;
+                self.search.focused = false;
+                self.find.focus = FindFocus::None;
+                self.drag = None;
+                self.terminal_menu = Some(TerminalContextMenu { x, y });
+            } else {
+                self.terminal_menu = None;
+            }
             return effects;
         }
         let hit = self.hit_test(x, y);
@@ -2010,14 +2587,51 @@ impl IdeApp {
             }
             return effects;
         }
+        // 终端右键菜单：左键点菜单项执行动作，点击其他位置仅关闭菜单。
+        if self.terminal_menu.is_some() {
+            self.terminal_menu = None;
+            if let Hit::TerminalMenuItem(action) = hit {
+                if self.terminal_menu_enabled(action) {
+                    self.apply_terminal_menu_action(action, &mut effects);
+                }
+            }
+            return effects;
+        }
+
+        // 点击终端以外的区域时让终端失焦（拖动面板高度 / 最大化按钮例外，焦点保持不变）。
+        if !matches!(
+            hit,
+            Hit::PanelResize
+                | Hit::PanelMaximize
+                | Hit::PanelClose
+                | Hit::PanelTab(_)
+                | Hit::PanelBody
+        ) {
+            self.terminal.focused = false;
+            self.terminal.clear_selection();
+        }
 
         match hit {
-            Hit::None | Hit::Overlay | Hit::Breadcrumb | Hit::SidebarBody | Hit::PanelBody => {}
+            Hit::None | Hit::Overlay | Hit::Breadcrumb | Hit::SidebarBody => {}
+            Hit::PanelBody => {
+                if self.panel_tab == PanelTab::Terminal {
+                    self.terminal.focused = true;
+                    self.search.focused = false;
+                    self.find.focus = FindFocus::None;
+                    // 左键按下开始一次终端文本拖选。
+                    if button == MouseButton::Left {
+                        self.terminal.clear_selection();
+                        if let Some(cell) = self.terminal_cell_at(x, y) {
+                            self.drag = Some(DragState::TerminalSelect { anchor: cell });
+                        }
+                    }
+                }
+            }
             Hit::TitleBar => {}
             Hit::MenuBarItem(idx) => {
                 self.menu_open = if self.menu_open == Some(idx) { None } else { Some(idx) };
             }
-            Hit::MenuItem { .. } => {}
+            Hit::MenuItem { .. } | Hit::TerminalMenuItem(_) => {}
             Hit::WindowControl(WindowControl::Close) => effects.push(Effect::Exit),
             Hit::WindowControl(WindowControl::Minimize) => effects.push(Effect::MinimizeWindow),
             Hit::WindowControl(WindowControl::Maximize) => effects.push(Effect::ToggleMaximizeWindow),
@@ -2205,10 +2819,21 @@ impl IdeApp {
                 }
             }
             Hit::PanelTab(tab) => {
+                self.terminal_menu = None;
                 self.panel_tab = tab;
+                self.terminal.focused = tab == PanelTab::Terminal;
+                if tab == PanelTab::Terminal {
+                    self.search.focused = false;
+                    self.find.focus = FindFocus::None;
+                } else {
+                    self.terminal.clear_selection();
+                }
             }
             Hit::PanelClose => {
+                self.terminal_menu = None;
                 self.panel_visible = false;
+                self.terminal.focused = false;
+                self.terminal.clear_selection();
             }
             Hit::PanelMaximize => {
                 if self.panel_height > 320.0 {
@@ -2296,6 +2921,12 @@ impl IdeApp {
             self.menu_open = None;
             return effects;
         }
+        if self.terminal_menu.is_some() {
+            self.terminal_menu = None;
+            if key == Key::Escape {
+                return effects;
+            }
+        }
         if self.chord_k {
             self.chord_k = false;
             if let Key::Letter(ch) = key {
@@ -2308,6 +2939,11 @@ impl IdeApp {
                 }
             }
             return effects;
+        }
+
+        // 终端聚焦时优先把按键交给终端（保留的全局快捷键在内部处理）。
+        if self.terminal_captures_keyboard() {
+            return self.handle_terminal_key(key, modifiers);
         }
 
         // 全局快捷键
@@ -2553,8 +3189,17 @@ impl IdeApp {
     }
 
     fn handle_text(&mut self, text: &str) -> Vec<Effect> {
-        let effects = Vec::new();
+        let mut effects = Vec::new();
+        self.terminal_menu = None;
         if self.about_visible || self.confirm.is_some() || self.menu_open.is_some() {
+            return effects;
+        }
+        if self.terminal_captures_keyboard() {
+            if self.terminal.is_running() && !text.is_empty() {
+                self.terminal.emulator.scroll_to_bottom();
+                self.terminal.clear_selection();
+                effects.push(Effect::TerminalWrite(text.as_bytes().to_vec()));
+            }
             return effects;
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -2777,27 +3422,32 @@ impl IdeApp {
                 self.sidebar_visible = true;
                 self.sidebar_view = SidebarView::Explorer;
                 self.search.focused = false;
+                self.terminal.focused = false;
             }
             CommandId::FocusSearch => {
                 self.sidebar_visible = true;
                 self.sidebar_view = SidebarView::Search;
                 self.search.focused = true;
+                self.terminal.focused = false;
                 self.reset_blink();
             }
             CommandId::FocusSourceControl => {
                 self.sidebar_visible = true;
                 self.sidebar_view = SidebarView::SourceControl;
                 self.search.focused = false;
+                self.terminal.focused = false;
             }
             CommandId::FocusRunDebug => {
                 self.sidebar_visible = true;
                 self.sidebar_view = SidebarView::RunDebug;
                 self.search.focused = false;
+                self.terminal.focused = false;
             }
             CommandId::FocusExtensions => {
                 self.sidebar_visible = true;
                 self.sidebar_view = SidebarView::Extensions;
                 self.search.focused = false;
+                self.terminal.focused = false;
                 // 第一次打开扩展侧边栏时向宿主询问能力，打通 IDE ⇄ 扩展宿主的通路。
                 if !self.host.is_connected() {
                     effects.push(Effect::HostSend(self.host.frame_capabilites()));
@@ -2807,14 +3457,27 @@ impl IdeApp {
                 self.sidebar_visible = !self.sidebar_visible;
             }
             CommandId::TogglePanel => {
+                self.terminal_menu = None;
                 self.panel_visible = !self.panel_visible;
+                if self.panel_visible && self.panel_tab == PanelTab::Terminal {
+                    self.terminal.focused = true;
+                    self.search.focused = false;
+                    self.find.focus = FindFocus::None;
+                } else if !self.panel_visible {
+                    self.terminal.focused = false;
+                }
             }
             CommandId::ToggleTerminal => {
+                self.terminal_menu = None;
                 if self.panel_visible && self.panel_tab == PanelTab::Terminal {
                     self.panel_visible = false;
+                    self.terminal.focused = false;
                 } else {
                     self.panel_visible = true;
                     self.panel_tab = PanelTab::Terminal;
+                    self.terminal.focused = true;
+                    self.search.focused = false;
+                    self.find.focus = FindFocus::None;
                 }
             }
             CommandId::ToggleFullScreen => effects.push(Effect::ToggleFullScreen),
@@ -3262,6 +3925,7 @@ impl IdeApp {
             return;
         };
         self.search.focused = false;
+        self.terminal.focused = false;
         self.menu_open = None;
         self.find.open = true;
         self.find.show_replace = replace;
@@ -3474,8 +4138,10 @@ impl IdeApp {
     fn open_palette(&mut self, mode: PaletteMode) {
         self.chord_k = false;
         self.menu_open = None;
+        self.terminal_menu = None;
         self.about_visible = false;
         self.search.focused = false;
+        self.terminal.focused = false;
         let all_files: Vec<PathBuf> = if mode == PaletteMode::Files {
             self.workspace
                 .as_ref()
@@ -4173,5 +4839,428 @@ mod tests {
 
         app.execute_command(CommandId::ToggleEol);
         assert_eq!(app.tabs[0].doc.eol, Eol::CrLf);
+    }
+
+    fn terminal_line(app: &IdeApp, row: usize) -> String {
+        let rows = app.terminal.emulator.visible_rows();
+        let text: String = rows[row]
+            .iter()
+            .filter(|c| c.ch != '\0')
+            .map(|c| c.ch)
+            .collect();
+        text.trim_end().to_string()
+    }
+
+    fn terminal_menu_click(app: &mut IdeApp, action: TerminalMenuAction) -> Vec<Effect> {
+        let r = app
+            .terminal_menu_items()
+            .into_iter()
+            .find(|(a, _)| *a == action)
+            .map(|(_, r)| r)
+            .expect("菜单应包含该动作");
+        click(app, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    #[test]
+    fn 终端启动输入粘贴与退出重启() {
+        let mut app = app();
+        let fx = key(&mut app, Key::Letter('J'), true, false);
+        assert!(app.panel_visible);
+        assert_eq!(app.panel_tab, PanelTab::Terminal);
+        assert!(app.terminal.focused);
+        assert_eq!(app.terminal.status, TerminalStatus::Running);
+        let spawn = fx.iter().find_map(|e| match e {
+            Effect::TerminalSpawn { cols, rows, .. } => Some((*cols, *rows)),
+            _ => None,
+        });
+        let (cols, rows) = spawn.expect("首次显示终端应请求启动 PTY");
+        assert_eq!((app.terminal.cols, app.terminal.rows), (cols, rows));
+        assert_eq!(app.terminal.emulator.cols(), cols as usize);
+        assert_eq!(app.terminal.emulator.rows(), rows as usize);
+
+        // 模拟 shell 输出
+        app.handle(InputEvent::TerminalOutput(b"hello\r\nworld".to_vec()));
+        assert_eq!(terminal_line(&app, 0), "hello");
+        assert_eq!(terminal_line(&app, 1), "world");
+
+        // 文本输入
+        let fx = app.handle(InputEvent::Text("echo".into()));
+        assert_eq!(fx, vec![Effect::TerminalWrite(b"echo".to_vec())]);
+
+        // Enter / Ctrl+C / 方向键
+        let fx = app.handle(InputEvent::Key {
+            key: Key::Enter,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(fx, vec![Effect::TerminalWrite(vec![b'\r'])]);
+        let fx = key(&mut app, Key::Letter('C'), true, false);
+        assert_eq!(fx, vec![Effect::TerminalWrite(vec![0x03])]);
+        let fx = app.handle(InputEvent::Key {
+            key: Key::Up,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(fx, vec![Effect::TerminalWrite(b"\x1b[A".to_vec())]);
+        let fx = app.handle(InputEvent::Key {
+            key: Key::Up,
+            modifiers: Modifiers {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+        });
+        assert_eq!(fx, vec![Effect::TerminalWrite(b"\x1b[1;5A".to_vec())]);
+
+        // Bracketed paste：统一换行为 CR 并包裹 ST 标记
+        app.handle(InputEvent::TerminalOutput(b"\x1b[?2004h".to_vec()));
+        let fx = app.handle(InputEvent::Paste("a\nb".into()));
+        assert_eq!(
+            fx,
+            vec![Effect::TerminalWrite(b"\x1b[200~a\rb\x1b[201~".to_vec())]
+        );
+
+        // DSR 光标报告：应回写 ESC[row;colR
+        let fx = app.handle(InputEvent::TerminalOutput(b"\x1b[6n".to_vec()));
+        assert_eq!(
+            fx,
+            vec![Effect::TerminalWrite(b"\x1b[2;6R".to_vec())]
+        );
+
+        // 退出后输入被消费；Enter 重新启动并重新请求 spawn
+        app.handle(InputEvent::TerminalExited(Some(7)));
+        assert_eq!(app.terminal.status, TerminalStatus::Exited(Some(7)));
+        let fx = app.handle(InputEvent::Text("ignored".into()));
+        assert!(fx.is_empty());
+        let fx = key(&mut app, Key::Enter, false, false);
+        assert!(matches!(app.terminal.status, TerminalStatus::Running));
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, Effect::TerminalSpawn { .. })));
+        assert_eq!(terminal_line(&app, 0), "");
+    }
+
+    #[test]
+    fn 终端焦点切换滚轮回滚与尺寸同步() {
+        let mut app = app();
+        key(&mut app, Key::Letter('J'), true, false);
+        let body = app.terminal_body_rect().unwrap();
+
+        // 点击编辑区使终端失焦
+        let editor = app.layout.editor;
+        click(&mut app, editor.x + 20.0, editor.y + 10.0);
+        assert!(!app.terminal.focused);
+
+        // 点击终端正文重新聚焦
+        click(&mut app, body.x + 20.0, body.y + 10.0);
+        assert!(app.terminal.focused);
+
+        // F1 打开命令面板：终端失焦，文字进入命令面板而不是终端
+        let fx = key(&mut app, Key::F1, false, false);
+        assert!(app.palette.is_some());
+        assert!(!app.terminal.focused);
+        assert!(fx.is_empty());
+        let fx = app.handle(InputEvent::Text("x".into()));
+        assert!(fx.is_empty());
+        assert!(app.palette.as_ref().unwrap().query.contains('x'));
+        key(&mut app, Key::Escape, false, false);
+        assert!(app.palette.is_none());
+
+        // 重新点击终端并输出足够多行以产生滚动历史
+        click(&mut app, body.x + 20.0, body.y + 10.0);
+        assert!(app.terminal.focused);
+        let mut out = Vec::new();
+        for i in 0..40 {
+            out.extend_from_slice(format!("line{i}\r\n").as_bytes());
+        }
+        app.handle(InputEvent::TerminalOutput(out));
+        assert!(app.terminal.emulator.scrollback_len() > 0);
+
+        let line_h = app.terminal_line_height();
+        app.handle(InputEvent::MouseWheel {
+            x: body.x + 20.0,
+            y: body.y + 10.0,
+            delta_y: line_h * 2.0,
+            delta_x: 0.0,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(app.terminal.emulator.view_offset(), 2);
+        app.handle(InputEvent::MouseWheel {
+            x: body.x + 20.0,
+            y: body.y + 10.0,
+            delta_y: -line_h * 10.0,
+            delta_x: 0.0,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(app.terminal.emulator.view_offset(), 0);
+
+        // 改变窗口尺寸时同步终端行列并发出 TerminalResize
+        let old = (
+            app.terminal.emulator.cols(),
+            app.terminal.emulator.rows(),
+        );
+        let fx = app.handle(InputEvent::Resize {
+            width: 900.0,
+            height: 650.0,
+        });
+        let new = (
+            app.terminal.emulator.cols(),
+            app.terminal.emulator.rows(),
+        );
+        assert_ne!(old, new);
+        assert!(fx.iter().any(|e| match e {
+            Effect::TerminalResize { cols, rows } => {
+                *cols as usize == new.0 && *rows as usize == new.1
+            }
+            _ => false,
+        }));
+
+        // Ctrl+` 隐藏 / 再次显示终端并恢复焦点
+        let fx = key(&mut app, Key::Backquote, true, false);
+        assert!(fx.is_empty());
+        assert!(!app.panel_visible);
+        assert!(!app.terminal.focused);
+        let fx = key(&mut app, Key::Backquote, true, false);
+        assert!(fx.is_empty());
+        assert!(app.panel_visible);
+        assert_eq!(app.panel_tab, PanelTab::Terminal);
+        assert!(app.terminal.focused);
+    }
+
+    #[test]
+    fn 终端拖选复制与选区清除() {
+        let mut app = app();
+        key(&mut app, Key::Letter('J'), true, false);
+        let body = app.terminal_body_rect().unwrap();
+        app.handle(InputEvent::TerminalOutput(
+            b"hello world\r\nsecond line".to_vec(),
+        ));
+        let cw = app.terminal_char_width().max(1.0);
+        let lh = app.terminal_line_height().max(1.0);
+        let ox = body.x + TERMINAL_PAD_X;
+        let oy = body.y + TERMINAL_PAD_Y;
+        let x0 = ox + cw * 0.5;
+        let y0 = oy + lh * 0.5;
+        let x1 = ox + cw * 5.5;
+        let y1 = oy + lh * 1.5;
+
+        // 左键按下并拖动选择第 0 行 0..=5 列与第 1 行 0..=5 列
+        app.handle(InputEvent::MouseDown {
+            x: x0,
+            y: y0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        app.handle(InputEvent::MouseMove { x: x1, y: y1 });
+        app.handle(InputEvent::MouseUp {
+            x: x1,
+            y: y1,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        });
+        assert!(app.terminal.selection.is_some());
+        assert_eq!(app.terminal.selected_text, "hello world\nsecond");
+
+        // Ctrl+C 有选区时复制到剪贴板，不发送中断字符
+        let fx = key(&mut app, Key::Letter('C'), true, false);
+        assert_eq!(fx, vec![Effect::SetClipboard("hello world\nsecond".to_string())]);
+
+        // 右键弹出上下文菜单，而不是静默复制
+        let fx = app.handle(InputEvent::MouseDown {
+            x: x1,
+            y: y1,
+            button: MouseButton::Right,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        assert!(fx.is_empty());
+        assert!(app.terminal_menu.is_some());
+        assert!(app.terminal_menu_rect().is_some());
+        assert_eq!(app.terminal_menu_items().len(), 4);
+        assert!(app.terminal_menu_enabled(TerminalMenuAction::Copy));
+        assert!(app.terminal_menu_enabled(TerminalMenuAction::Paste));
+        assert!(app.terminal_menu_enabled(TerminalMenuAction::SelectAll));
+        assert!(app.terminal_menu_enabled(TerminalMenuAction::ClearSelection));
+
+        // 点击菜单“复制”
+        let fx = terminal_menu_click(&mut app, TerminalMenuAction::Copy);
+        assert_eq!(fx, vec![Effect::SetClipboard("hello world\nsecond".to_string())]);
+        assert!(app.terminal_menu.is_none());
+
+        // 点击菜单“粘贴”向平台层请求读取剪贴板
+        app.handle(InputEvent::MouseDown {
+            x: x1,
+            y: y1,
+            button: MouseButton::Right,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        let fx = terminal_menu_click(&mut app, TerminalMenuAction::Paste);
+        assert_eq!(fx, vec![Effect::RequestPaste]);
+        assert!(app.terminal_menu.is_none());
+
+        // Escape 与点击菜单外部均只关闭菜单
+        app.handle(InputEvent::MouseDown {
+            x: x1,
+            y: y1,
+            button: MouseButton::Right,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        let fx = key(&mut app, Key::Escape, false, false);
+        assert!(fx.is_empty());
+        assert!(app.terminal_menu.is_none());
+        app.handle(InputEvent::MouseDown {
+            x: x1,
+            y: y1,
+            button: MouseButton::Right,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        let editor = app.layout.editor;
+        let fx = click(&mut app, editor.x + 20.0, editor.y + 10.0);
+        assert!(fx.is_empty());
+        assert!(app.terminal_menu.is_none());
+        assert!(app.terminal.selection.is_some());
+
+        // 菜单元动作“清除选择”
+        app.terminal_menu = Some(TerminalContextMenu { x: x1, y: y1 });
+        let fx = terminal_menu_click(&mut app, TerminalMenuAction::ClearSelection);
+        assert!(fx.is_empty());
+        assert!(app.terminal.selection.is_none());
+        assert!(app.terminal.selected_text.is_empty());
+
+        // 输入会清除选区；此后 Ctrl+C 恢复发送 0x03
+        let fx = key(&mut app, Key::Letter('A'), true, false);
+        assert_eq!(fx, vec![Effect::TerminalWrite(vec![0x01])]);
+        assert!(app.terminal.selection.is_none());
+        assert!(app.terminal.selected_text.is_empty());
+        let fx = key(&mut app, Key::Letter('C'), true, false);
+        assert_eq!(fx, vec![Effect::TerminalWrite(vec![0x03])]);
+
+        // 无选区时右键菜单仍弹出，但复制/清除禁用；“全选”可用
+        let fx = app.handle(InputEvent::MouseDown {
+            x: x1,
+            y: y1,
+            button: MouseButton::Right,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        assert!(fx.is_empty());
+        assert!(app.terminal_menu.is_some());
+        assert!(!app.terminal_menu_enabled(TerminalMenuAction::Copy));
+        assert!(!app.terminal_menu_enabled(TerminalMenuAction::ClearSelection));
+        assert!(app.terminal_menu_enabled(TerminalMenuAction::SelectAll));
+        let fx = terminal_menu_click(&mut app, TerminalMenuAction::SelectAll);
+        assert!(fx.is_empty());
+        assert!(app.terminal.selection.is_some());
+        assert!(app.terminal.selected_text.contains("hello world"));
+        assert!(app.terminal.selected_text.contains("second"));
+
+        // 再次选中后点击编辑器：选区与焦点一并清除
+        app.handle(InputEvent::MouseDown {
+            x: x0,
+            y: y0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        app.handle(InputEvent::MouseMove { x: x1, y: y1 });
+        app.handle(InputEvent::MouseUp {
+            x: x1,
+            y: y1,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        });
+        assert!(!app.terminal.selected_text.is_empty());
+        let editor = app.layout.editor;
+        click(&mut app, editor.x + 20.0, editor.y + 10.0);
+        assert!(app.terminal.selection.is_none());
+        assert!(!app.terminal.focused);
+    }
+
+    #[test]
+    fn 终端拖选边缘自动滚动() {
+        let mut app = app();
+        key(&mut app, Key::Letter('J'), true, false);
+        let body = app.terminal_body_rect().unwrap();
+
+        let mut out = Vec::new();
+        for i in 0..60 {
+            out.extend_from_slice(format!("line{i:02}\r\n").as_bytes());
+        }
+        app.handle(InputEvent::TerminalOutput(out));
+        assert!(app.terminal.emulator.scrollback_len() > 0);
+        assert_eq!(app.terminal.emulator.view_offset(), 0);
+
+        let cw = app.terminal_char_width().max(1.0);
+        let lh = app.terminal_line_height().max(1.0);
+        let x = body.x + TERMINAL_PAD_X + cw * 1.5;
+        let y = body.y + TERMINAL_PAD_Y + lh * 5.5;
+
+        // 从第 5 行开始左键拖选
+        app.handle(InputEvent::MouseDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        assert!(matches!(app.drag, Some(DragState::TerminalSelect { .. })));
+
+        // 拖到终端正文上边缘：向上滚动一行，锚点行同步下移，活动端固定在首行。
+        app.handle(InputEvent::MouseMove {
+            x,
+            y: body.y + 1.0,
+        });
+        assert_eq!(app.terminal.emulator.view_offset(), 1);
+        let sel = app.terminal.selection.unwrap();
+        assert_eq!(sel.anchor.0, 6);
+        assert_eq!(sel.focus.0, 0);
+        assert!(matches!(
+            app.drag,
+            Some(DragState::TerminalSelect { anchor: (6, _) })
+        ));
+
+        // 鼠标停在边缘不动时，Tick 持续驱动滚动。
+        for i in 0..3 {
+            app.handle(InputEvent::Tick {
+                now_ms: 1000 + i * 30,
+            });
+        }
+        let up_offset = app.terminal.emulator.view_offset();
+        assert!(up_offset >= 4);
+        let rows = app.terminal.emulator.visible_rows().len();
+        let sel = app.terminal.selection.unwrap();
+        // 锚点行最多下移到可见末行后夹取，仍在当前视口内保持拖选。
+        assert_eq!(sel.anchor.0, rows - 1);
+        assert_eq!(sel.focus.0, 0);
+        assert!(!app.terminal.selected_text.is_empty());
+
+        // 拖到终端正文下边缘：向下回滚并持续滚到底部。
+        app.handle(InputEvent::MouseMove {
+            x,
+            y: body.bottom() + 2.0,
+        });
+        assert!(app.terminal.emulator.view_offset() < up_offset);
+        let after_down_one = app.terminal.emulator.view_offset();
+        app.handle(InputEvent::Tick { now_ms: 1200 });
+        assert!(app.terminal.emulator.view_offset() < after_down_one);
+        for i in 0..40 {
+            app.handle(InputEvent::Tick {
+                now_ms: 1300 + i * 30,
+            });
+        }
+        assert_eq!(app.terminal.emulator.view_offset(), 0);
+        let sel = app.terminal.selection.unwrap();
+        assert_eq!(sel.focus.0, app.terminal.emulator.rows() - 1);
+
+        // 松开鼠标后停止自动滚动。
+        app.handle(InputEvent::MouseUp {
+            x,
+            y: body.bottom() + 2.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        });
+        assert!(app.drag.is_none());
     }
 }

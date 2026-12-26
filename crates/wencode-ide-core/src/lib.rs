@@ -24,6 +24,7 @@ pub mod document;
 pub mod host_link;
 pub mod layout;
 pub mod syntax;
+pub mod terminal;
 pub mod theme;
 pub mod workspace;
 
@@ -36,4 +37,5 @@ pub use commands::{CommandId, MenuEntry};
 pub use document::{Cursor, Document, Eol, Language, Selection};
 pub use host_link::{HostIn, HostLink};
 pub use layout::{Layout, Rect};
+pub use terminal::{Terminal, TerminalSelection, TerminalState, TerminalStatus};
 pub use theme::Color;

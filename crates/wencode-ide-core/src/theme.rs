@@ -231,6 +231,16 @@ pub const COUNT_BADGE_FG: Color = rgb(0xF8, 0xF8, 0xF8);
 pub const TERMINAL_PROMPT: Color = rgb(0x56, 0x9C, 0xD6);
 /// 终端输出文字。
 pub const TERMINAL_FG: Color = rgb(0xCC, 0xCC, 0xCC);
+/// 终端字号（逻辑像素）。
+pub const TERMINAL_FONT_SIZE: f32 = 13.0;
+/// 终端行高。
+pub const TERMINAL_LINE_HEIGHT: f32 = 19.0;
+/// 终端正文左右内边距。
+pub const TERMINAL_PAD_X: f32 = 10.0;
+/// 终端正文上下内边距。
+pub const TERMINAL_PAD_Y: f32 = 6.0;
+/// 终端选区高亮背景色。
+pub const TERMINAL_SELECTION_BG: Color = rgba(0x26, 0x4F, 0x78, 0xCC);
 /// 滚动条轨道（透明）。
 pub const TRANSPARENT: Color = rgba(0x00, 0x00, 0x00, 0x00);
 

@@ -1,6 +1,9 @@
 //! eframe 应用外壳：窗口输入 → 核心 [`InputEvent`] → 执行 [`Effect`] → 绘制界面。
 
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -8,6 +11,9 @@ use eframe::egui::{
 };
 use egui_notify::{Anchor, Toasts};
 use notify::Watcher as _;
+use portable_pty::{
+    native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtyPair, PtySize,
+};
 use wencode_ide_core::app::{
     CursorKind, DragState, Effect, IdeApp, InputEvent, Key, Modifiers, MouseButton, ToastKind,
     TOAST_DURATION_MS,
@@ -18,6 +24,31 @@ use wencode_ide_core::theme::{EDITOR_FONT_SIZE, EDITOR_LINE_HEIGHT};
 
 use crate::fonts;
 use crate::render;
+
+/// 终端后台线程发回 UI 线程的事件。
+enum TerminalEvent {
+    /// PTY 输出字节。
+    Output(Vec<u8>),
+    /// 子进程退出（退出码）。
+    Exited(Option<i32>),
+    /// 读写 / 启动错误。
+    Error(String),
+}
+
+/// 终端 PTY 运行时（仅存在于 egui 平台层）。
+struct TerminalRuntime {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    rx: Receiver<TerminalEvent>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+}
+
+impl Drop for TerminalRuntime {
+    fn drop(&mut self) {
+        // 面板重建 / 关闭终端时结束后台 shell，避免残留孤儿进程。
+        let _ = self.killer.kill();
+    }
+}
 
 /// 工作区文件监视句柄（`notify` 跨平台文件监视）。
 struct WatchHandle {
@@ -37,6 +68,8 @@ pub struct WenCodeApp {
     last_fs_refresh_ms: u64,
     /// 待发给扩展宿主的 JSON-RPC 帧（平台层接入 stdio 后直接冲刷）。
     host_outbox: Vec<Vec<u8>>,
+    /// 当前终端 PTY 运行时（未打开或已失败时为 None）。
+    terminal_runtime: Option<TerminalRuntime>,
 }
 
 impl WenCodeApp {
@@ -71,6 +104,7 @@ impl WenCodeApp {
             watched_root: None,
             last_fs_refresh_ms: 0,
             host_outbox: Vec::new(),
+            terminal_runtime: None,
         }
     }
 
@@ -126,10 +160,37 @@ impl WenCodeApp {
         clicks
     }
 
+    /// 取出后台终端线程已到达的事件并喂回核心状态机。
+    fn drain_terminal_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rt) = &self.terminal_runtime {
+            while let Ok(ev) = rt.rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            let input = match ev {
+                TerminalEvent::Output(bytes) => InputEvent::TerminalOutput(bytes),
+                TerminalEvent::Exited(code) => InputEvent::TerminalExited(code),
+                TerminalEvent::Error(err) => InputEvent::TerminalError(err),
+            };
+            let fx = self.app.handle(input);
+            self.apply_effects(ctx, fx);
+        }
+        ctx.request_repaint();
+    }
+
     fn apply_effects(&mut self, ctx: &egui::Context, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
                 Effect::SetClipboard(text) => ctx.copy_text(text),
+                Effect::RequestPaste => {
+                    // 由 egui-winit 读取系统剪贴板，下一帧作为 Event::Paste 回传。
+                    ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+                }
                 Effect::RequestOpenFile => {
                     if let Some(path) = rfd::FileDialog::new().set_title("打开文件").pick_file() {
                         let fx = self.app.open_file(&path, None, None);
@@ -172,6 +233,56 @@ impl WenCodeApp {
                     self.host_outbox.push(frame);
                     ctx.request_repaint();
                 }
+                Effect::TerminalSpawn { cols, rows, cwd } => {
+                    // 先释放旧运行时（Drop 会结束旧 shell），再启动新 PTY。
+                    self.terminal_runtime = None;
+                    match spawn_terminal(cols, rows, cwd, ctx.clone()) {
+                        Ok(rt) => {
+                            self.terminal_runtime = Some(rt);
+                            ctx.request_repaint();
+                        }
+                        Err(err) => {
+                            let fx = self.app.handle(InputEvent::TerminalError(err));
+                            self.apply_effects(ctx, fx);
+                        }
+                    }
+                }
+                Effect::TerminalWrite(bytes) => {
+                    let mut failure: Option<String> = None;
+                    if let Some(rt) = self.terminal_runtime.as_mut() {
+                        if let Err(err) = rt
+                            .writer
+                            .write_all(&bytes)
+                            .and_then(|_| rt.writer.flush())
+                        {
+                            failure = Some(format!("写入终端失败：{err}"));
+                        }
+                    } else {
+                        failure = Some("终端进程尚未启动".to_string());
+                    }
+                    if let Some(err) = failure {
+                        let fx = self.app.handle(InputEvent::TerminalError(err));
+                        self.apply_effects(ctx, fx);
+                    }
+                }
+                Effect::TerminalResize { cols, rows } => {
+                    let mut failure: Option<String> = None;
+                    if let Some(rt) = self.terminal_runtime.as_mut() {
+                        let size = PtySize {
+                            rows,
+                            cols,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        };
+                        if let Err(err) = rt.master.resize(size) {
+                            failure = Some(format!("调整终端尺寸失败：{err}"));
+                        }
+                    }
+                    if let Some(err) = failure {
+                        let fx = self.app.handle(InputEvent::TerminalError(err));
+                        self.apply_effects(ctx, fx);
+                    }
+                }
                 Effect::Exit => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -188,6 +299,8 @@ impl eframe::App for WenCodeApp {
             self.app.set_metrics(char_width, EDITOR_LINE_HEIGHT);
             self.metrics_initialized = true;
         }
+        // 先处理上一帧之后到达的终端输出 / 退出事件。
+        self.drain_terminal_events(ctx);
         let screen = ctx.screen_rect();
         let now_ms = (ctx.input(|i| i.time) * 1000.0).max(0.0) as u64;
         if (screen.width() - self.app.width).abs() > 0.01
@@ -201,16 +314,25 @@ impl eframe::App for WenCodeApp {
         }
 
         let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
-        let (primary_pressed, primary_released, middle_pressed, middle_released, mods_now) =
-            ctx.input(|i| {
-                (
-                    i.pointer.primary_pressed(),
-                    i.pointer.primary_released(),
-                    i.pointer.button_pressed(PointerButton::Middle),
-                    i.pointer.button_released(PointerButton::Middle),
-                    i.modifiers,
-                )
-            });
+        let (
+            primary_pressed,
+            primary_released,
+            middle_pressed,
+            middle_released,
+            secondary_pressed,
+            secondary_released,
+            mods_now,
+        ) = ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.button_pressed(PointerButton::Middle),
+                i.pointer.button_released(PointerButton::Middle),
+                i.pointer.button_pressed(PointerButton::Secondary),
+                i.pointer.button_released(PointerButton::Secondary),
+                i.modifiers,
+            )
+        });
         let (maximized, fullscreen) = ctx.input(|i| {
             let vp = i.viewport();
             (
@@ -261,12 +383,14 @@ impl eframe::App for WenCodeApp {
         }
 
         // 鼠标按下 / 抬起
-        if !edge_resizing && (primary_pressed || middle_pressed) {
+        if !edge_resizing && (primary_pressed || middle_pressed || secondary_pressed) {
             if let Some(pos) = pointer_pos {
                 let button = if primary_pressed {
                     MouseButton::Left
-                } else {
+                } else if middle_pressed {
                     MouseButton::Middle
+                } else {
+                    MouseButton::Right
                 };
                 let clicks = self.next_click_count(pos, now_ms, button);
                 events.push(InputEvent::MouseDown {
@@ -278,12 +402,14 @@ impl eframe::App for WenCodeApp {
                 });
             }
         }
-        if primary_released || middle_released {
+        if primary_released || middle_released || secondary_released {
             if let Some(pos) = pointer_pos {
                 let button = if primary_released {
                     MouseButton::Left
-                } else {
+                } else if middle_released {
                     MouseButton::Middle
+                } else {
+                    MouseButton::Right
                 };
                 events.push(InputEvent::MouseUp {
                     x: pos.x,
@@ -319,6 +445,28 @@ impl eframe::App for WenCodeApp {
                 egui::Event::Paste(text) => {
                     events.push(InputEvent::Paste(text.clone()));
                 }
+                // egui-winit 会把 Ctrl+C / Ctrl+X（以及 Ctrl+Insert）直接拦截成 Copy / Cut，
+                // 不再发出按键事件；这里还原成 Ctrl+C / Ctrl+X，供编辑器和终端统一处理。
+                egui::Event::Copy => {
+                    events.push(InputEvent::Key {
+                        key: Key::Letter('C'),
+                        modifiers: Modifiers {
+                            ctrl: true,
+                            shift: mods_now.shift,
+                            alt: false,
+                        },
+                    });
+                }
+                egui::Event::Cut => {
+                    events.push(InputEvent::Key {
+                        key: Key::Letter('X'),
+                        modifiers: Modifiers {
+                            ctrl: true,
+                            shift: false,
+                            alt: false,
+                        },
+                    });
+                }
                 egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
                     events.push(InputEvent::Text(text.clone()));
                 }
@@ -333,6 +481,9 @@ impl eframe::App for WenCodeApp {
             let fx = self.app.handle(ev);
             self.apply_effects(ctx, fx);
         }
+
+        // 本轮事件可能刚启动终端；立即再收取一次首批输出。
+        self.drain_terminal_events(ctx);
 
         // 文件监视：磁盘变化后刷新工作区树与未修改的打开文件（节流 350ms）
         self.sync_watcher();
@@ -364,6 +515,7 @@ impl eframe::App for WenCodeApp {
                 DragState::SidebarResize => CursorKind::ResizeHorizontal,
                 DragState::PanelResize => CursorKind::ResizeVertical,
                 DragState::Select { .. } => CursorKind::Text,
+                DragState::TerminalSelect { .. } => CursorKind::Text,
                 _ => CursorKind::Default,
             }
         } else if let Some(pos) = pointer_pos {
@@ -413,8 +565,15 @@ impl eframe::App for WenCodeApp {
         // 通知浮层（egui-notify）
         self.toasts.show(ctx);
 
-        // 定时唤醒：光标闪烁
-        let wait = self.app.ms_until_next_tick();
+        // 定时唤醒：终端拖选时高频驱动边缘自动滚动，其余情况按光标闪烁节奏。
+        let wait = if matches!(
+            self.app.drag,
+            Some(DragState::TerminalSelect { .. })
+        ) {
+            30
+        } else {
+            self.app.ms_until_next_tick()
+        };
         ctx.request_repaint_after(Duration::from_millis(wait));
     }
 }
@@ -492,6 +651,138 @@ fn map_key(key: egui::Key, m: &egui::Modifiers) -> Option<Key> {
         _ => return None,
     };
     Some(mapped)
+}
+
+/// 选择平台默认 shell：Windows 优先 Windows PowerShell，Unix 使用 `$SHELL`。
+#[cfg(windows)]
+fn default_shell() -> (String, Vec<String>) {
+    if let Ok(windir) = std::env::var("WINDIR") {
+        let ps = PathBuf::from(&windir)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if ps.is_file() {
+            return (
+                ps.to_string_lossy().into_owned(),
+                vec!["-NoLogo".to_string()],
+            );
+        }
+    }
+    let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+    (comspec, Vec::new())
+}
+
+#[cfg(not(windows))]
+fn default_shell() -> (String, Vec<String>) {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    (shell, Vec::new())
+}
+
+/// 启动 PTY 子进程并创建后台读取 / 等待 / 写回通道。
+fn spawn_terminal(
+    cols: u16,
+    rows: u16,
+    cwd: Option<PathBuf>,
+    ctx: egui::Context,
+) -> Result<TerminalRuntime, String> {
+    let pty_system = native_pty_system();
+    let size = PtySize {
+        rows: rows.max(1),
+        cols: cols.max(2),
+        pixel_width: 0,
+        pixel_height: 12,
+    };
+    let PtyPair { slave, master } = pty_system
+        .openpty(size)
+        .map_err(|err| format!("无法创建伪终端：{err}"))?;
+
+    let (program, args) = default_shell();
+    let mut cmd = CommandBuilder::new(program);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    if let Some(dir) = cwd {
+        if dir.is_dir() {
+            cmd.cwd(dir);
+        }
+    }
+
+    let mut child = slave
+        .spawn_command(cmd)
+        .map_err(|err| format!("无法启动终端 shell：{err}"))?;
+    // 子进程已继承 slave，父进程立即释放 slave，避免 PTY 永不关闭。
+    drop(slave);
+
+    let writer = master
+        .take_writer()
+        .map_err(|err| format!("无法获取终端写入端：{err}"))?;
+    let mut reader = master
+        .try_clone_reader()
+        .map_err(|err| format!("无法获取终端读取端：{err}"))?;
+    let killer = child.clone_killer();
+
+    let (tx, rx) = mpsc::channel::<TerminalEvent>();
+
+    let tx_reader = tx.clone();
+    let ctx_reader = ctx.clone();
+    thread::Builder::new()
+        .name("wencode-terminal-reader".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx_reader
+                            .send(TerminalEvent::Output(buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        ctx_reader.request_repaint();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let _ = tx_reader.send(TerminalEvent::Error(format!(
+                            "读取终端输出失败：{err}"
+                        )));
+                        ctx_reader.request_repaint();
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|err| format!("无法创建终端读取线程：{err}"))?;
+
+    let tx_wait = tx;
+    let ctx_wait = ctx;
+    thread::Builder::new()
+        .name("wencode-terminal-wait".to_string())
+        .spawn(move || {
+            match child.wait() {
+                Ok(status) => {
+                    let code = status.exit_code() as i32;
+                    let _ = tx_wait.send(TerminalEvent::Exited(Some(code)));
+                }
+                Err(err) => {
+                    let _ = tx_wait.send(TerminalEvent::Error(format!(
+                        "等待终端进程失败：{err}"
+                    )));
+                }
+            }
+            ctx_wait.request_repaint();
+        })
+        .map_err(|err| format!("无法创建终端等待线程：{err}"))?;
+
+    Ok(TerminalRuntime {
+        master,
+        writer,
+        rx,
+        killer,
+    })
 }
 
 fn edge_resize_dir(pos: Pos2, rect: egui::Rect, margin: f32) -> Option<ResizeDirection> {

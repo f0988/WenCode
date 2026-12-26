@@ -10,11 +10,13 @@ use eframe::egui::{
 
 use wencode_ide_core::app::{
     ConfirmState, DragState, EditorGeometry, EditorTab, FindFocus, Hit, IdeApp, PaletteMode,
-    PaletteState, PanelTab, SidebarView, StatusItem, TitleAction, WelcomeAction, WindowControl,
+    PaletteState, PanelTab, SidebarView, StatusItem, TerminalMenuAction, TitleAction,
+    WelcomeAction, WindowControl,
 };
 use wencode_ide_core::commands::{menus, MenuEntry};
 use wencode_ide_core::document::prefix_units;
 use wencode_ide_core::layout::*;
+use wencode_ide_core::terminal::{resolve_colors, TerminalStatus};
 use wencode_ide_core::theme::*;
 
 use crate::fonts::{font_bold, font_mono, font_ui};
@@ -214,6 +216,11 @@ pub fn draw(painter: &Painter, app: &IdeApp, maximized: bool) {
         app.about_visible,
         0.14,
     );
+    let terminal_menu_t = ctx.animate_bool_with_time(
+        egui::Id::new("wv-appear-terminal-menu"),
+        app.terminal_menu.is_some(),
+        0.12,
+    );
     let window = Rect::new(0.0, 0.0, app.width, app.height);
     fill(painter, window, EDITOR_BG);
     draw_title_bar(painter, app, maximized);
@@ -237,6 +244,9 @@ pub fn draw(painter: &Painter, app: &IdeApp, maximized: bool) {
     }
     if app.about_visible {
         draw_about(painter, app, about_t);
+    }
+    if let Some(rect) = app.terminal_menu_rect() {
+        draw_terminal_menu(painter, app, rect, terminal_menu_t);
     }
     // 窗口外框
     painter.rect_stroke(
@@ -2058,40 +2068,173 @@ fn draw_panel(painter: &Painter, app: &IdeApp, panel: Rect) {
                 col(TEXT_MUTED),
             );
         }
-        PanelTab::Terminal => {
-            let mut y = body.y + 10.0;
-            let lines: [(&str, u32); 3] = [
-                ("WenCode 集成终端（占位）", TERMINAL_FG),
-                (
-                    "当前版本优先实现主界面外壳；终端进程接入将在后续版本提供。",
-                    TEXT_MUTED,
-                ),
-                (
-                    "提示：在资源管理器中打开文件夹，在编辑器中按 Ctrl+` 切换本面板。",
-                    TEXT_MUTED,
-                ),
-            ];
-            for (line, color) in lines {
-                clip.text(
-                    pos(body.x + 16.0, y + 9.0),
-                    Align2::LEFT_CENTER,
-                    line,
-                    font_mono(13.0),
-                    col(color),
-                );
-                y += 22.0;
+        PanelTab::Terminal => draw_terminal(painter, app, body),
+    }
+}
+
+/// 绘制集成终端：按模拟器单元格网格渲染背景、文本、下划线 / 删除线与光标。
+fn draw_terminal(painter: &Painter, app: &IdeApp, body: Rect) {
+    let clip = painter.with_clip_rect(er(body));
+    let emu = &app.terminal.emulator;
+    let font_size = app.terminal_font_size();
+    let line_h = app.terminal_line_height();
+    let char_w = app.terminal_char_width().max(1.0);
+    let ox = body.x + TERMINAL_PAD_X;
+    let oy = body.y + TERMINAL_PAD_Y;
+    let rows = emu.visible_rows();
+    let max_cols = (((body.w - TERMINAL_PAD_X * 2.0).max(char_w)) / char_w).floor() as usize;
+    let font = font_mono(font_size);
+
+    for (r, row) in rows.iter().enumerate() {
+        let y = oy + r as f32 * line_h;
+        if y + 1.0 > body.bottom() {
+            break;
+        }
+        let cols = row.len().min(max_cols);
+        if cols == 0 {
+            continue;
+        }
+
+        // 背景色块（合并相邻同色单元格）
+        let mut c = 0;
+        while c < cols {
+            let (_, bg) = resolve_colors(row[c].style, TERMINAL_FG, PANEL_BG);
+            let start = c;
+            while c < cols
+                && resolve_colors(row[c].style, TERMINAL_FG, PANEL_BG).1 == bg
+            {
+                c += 1;
             }
-            let prompt = match &app.workspace {
-                Some(ws) => format!("PS {}>", ws.root.display()),
-                None => "PS>".to_string(),
-            };
+            if bg != PANEL_BG {
+                fill(
+                    &clip,
+                    Rect::new(
+                        ox + start as f32 * char_w,
+                        y,
+                        (c - start) as f32 * char_w,
+                        line_h,
+                    ),
+                    bg,
+                );
+            }
+        }
+
+        // 文本选区高亮（覆盖在背景之上、文字之下）
+        if let Some(sel) = app.terminal.selection {
+            let ((sr, sc), (er, ec)) = sel.normalized();
+            if r >= sr && r <= er {
+                let c0 = if r == sr { sc } else { 0 }.min(cols - 1);
+                let c1 = if r == er { ec } else { cols - 1 }.min(cols - 1);
+                if c0 <= c1 {
+                    fill(
+                        &clip,
+                        Rect::new(
+                            ox + c0 as f32 * char_w,
+                            y,
+                            (c1 - c0 + 1) as f32 * char_w,
+                            line_h,
+                        ),
+                        TERMINAL_SELECTION_BG,
+                    );
+                }
+            }
+        }
+
+        // 前景文字（合并相邻同样式字符合成一次文本绘制）
+        let mut c = 0;
+        while c < cols {
+            let cell = &row[c];
+            if cell.ch == ' ' || cell.ch == '\0' {
+                c += 1;
+                continue;
+            }
+            let style = cell.style;
+            let (fg, _) = resolve_colors(style, TERMINAL_FG, PANEL_BG);
+            let fg = if style.dim { with_alpha(fg, 0x99) } else { fg };
+            let start = c;
+            let mut text = String::new();
+            while c < cols {
+                let next = &row[c];
+                if next.ch == '\0' {
+                    // 宽字符第二格：不单独绘制，但计入文本列宽。
+                    c += 1;
+                    continue;
+                }
+                if next.ch == ' ' {
+                    break;
+                }
+                let (nfg, _) = resolve_colors(next.style, TERMINAL_FG, PANEL_BG);
+                let nfg = if next.style.dim {
+                    with_alpha(nfg, 0x99)
+                } else {
+                    nfg
+                };
+                if nfg != fg
+                    || next.style.underline != style.underline
+                    || next.style.strikethrough != style.strikethrough
+                {
+                    break;
+                }
+                text.push(next.ch);
+                c += 1;
+            }
+            if text.is_empty() {
+                continue;
+            }
+            let x = ox + start as f32 * char_w;
+            let cy = y + line_h * 0.5;
             clip.text(
-                pos(body.x + 16.0, y + 9.0),
+                pos(x, cy),
                 Align2::LEFT_CENTER,
-                prompt,
-                font_mono(13.0),
-                col(TERMINAL_PROMPT),
+                &text,
+                font.clone(),
+                col(fg),
             );
+            let run_w = (c - start) as f32 * char_w;
+            if style.underline {
+                clip.line_segment(
+                    [pos(x, y + line_h - 2.0), pos(x + run_w, y + line_h - 2.0)],
+                    Stroke::new(1.0_f32, col(fg)),
+                );
+            }
+            if style.strikethrough {
+                clip.line_segment(
+                    [pos(x, y + line_h * 0.5), pos(x + run_w, y + line_h * 0.5)],
+                    Stroke::new(1.0_f32, col(fg)),
+                );
+            }
+        }
+    }
+
+    // 光标：聚焦时为闪烁实心块，失焦时为空心框。
+    if let Some((cr, cc)) = emu.cursor_view_pos() {
+        if cr < rows.len() && cc < rows[cr].len() && cc < max_cols {
+            let cx = ox + cc as f32 * char_w;
+            let cy = oy + cr as f32 * line_h;
+            let rect = Rect::new(cx, cy, char_w, line_h);
+            let running = app.terminal.status == TerminalStatus::Running;
+            if running && app.terminal.focused {
+                if app.blink_on {
+                    fill(&clip, rect, TERMINAL_FG);
+                    let cell = &rows[cr][cc];
+                    if cell.ch != ' ' && cell.ch != '\0' {
+                        clip.text(
+                            pos(cx, cy + line_h * 0.5),
+                            Align2::LEFT_CENTER,
+                            cell.ch.to_string(),
+                            font.clone(),
+                            col(PANEL_BG),
+                        );
+                    }
+                }
+            } else if running {
+                clip.rect_stroke(
+                    er(rect),
+                    CornerRadius::same(0),
+                    Stroke::new(1.0_f32, col(TERMINAL_FG)),
+                    StrokeKind::Inside,
+                );
+            }
         }
     }
 }
@@ -2270,6 +2413,76 @@ fn draw_menu(painter: &Painter, app: &IdeApp, open: usize, appear: f32) {
         }
     }
 }
+fn draw_terminal_menu(painter: &Painter, app: &IdeApp, rect: Rect, appear: f32) {
+    if appear <= 0.001 {
+        return;
+    }
+    let popup = overlay_painter(
+        painter,
+        "terminal-menu",
+        pos(rect.x, rect.y),
+        appear,
+        0.97,
+        -4.0,
+    );
+    let painter = &popup;
+    soft_shadow(painter, rect, 4);
+    fill_r(painter, rect, 4, MENU_BG);
+    stroke_r(painter, rect, 4, MENU_BORDER, 1.0);
+
+    for (action, r) in app.terminal_menu_items() {
+        let enabled = app.terminal_menu_enabled(action);
+        let h = if enabled {
+            hover_t(painter, app, &Hit::TerminalMenuItem(action))
+        } else {
+            0.0
+        };
+        if enabled && h > 0.001 {
+            fill_r_t(painter, r, 3, MENU_SELECTION, h);
+        }
+        let (label, shortcut) = match action {
+            TerminalMenuAction::Copy => ("复制", "Ctrl+C"),
+            TerminalMenuAction::Paste => ("粘贴", "Ctrl+V"),
+            TerminalMenuAction::SelectAll => ("全选", ""),
+            TerminalMenuAction::ClearSelection => ("清除选择", ""),
+        };
+        let base_fg = if enabled {
+            MENU_FG
+        } else {
+            mix_color(MENU_FG, MENU_BG, 0.45)
+        };
+        painter.text(
+            pos(r.x + 10.0, r.y + r.h / 2.0),
+            Align2::LEFT_CENTER,
+            label,
+            font_ui(13.0),
+            col(mix_color(
+                base_fg,
+                rgb(0xFF, 0xFF, 0xFF),
+                if enabled { h } else { 0.0 },
+            )),
+        );
+        if !shortcut.is_empty() {
+            let base_shortcut = if enabled {
+                MENU_SHORTCUT_FG
+            } else {
+                mix_color(MENU_SHORTCUT_FG, MENU_BG, 0.45)
+            };
+            painter.text(
+                pos(r.right() - 10.0, r.y + r.h / 2.0),
+                Align2::RIGHT_CENTER,
+                shortcut,
+                font_ui(12.0),
+                col(mix_color(
+                    base_shortcut,
+                    rgb(0xFF, 0xFF, 0xFF),
+                    if enabled { h } else { 0.0 },
+                )),
+            );
+        }
+    }
+}
+
 fn draw_palette(painter: &Painter, app: &IdeApp, p: &PaletteState, appear: f32) {
     let rows = p.items.len().min(PALETTE_MAX_VISIBLE).max(1);
     let rect = palette_rect(&app.layout, rows);
