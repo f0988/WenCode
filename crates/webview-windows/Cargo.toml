@@ -20,7 +20,7 @@ webview-core = { path = "../webview-core" }
 webview2-com.workspace = true
 webview2-com-sys.workspace = true
 windows-core.workspace = true
-windows = { version = "0.101.0", features = [
+windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",

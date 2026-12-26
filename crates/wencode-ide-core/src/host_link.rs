@@ -232,8 +232,10 @@ mod tests {
     fn 非法帧返回错误而不恐慌() {
         let mut link = HostLink::new();
         assert!(link.feed(b"garbage").is_ok()); // 头部未全：等后续字节
+
+        // 新连接中的非法帧：帧长度不足，仍然等待后续字节，不恐慌
+        let mut link = HostLink::new();
         let bad = format!("Content-Length: 99\r\n\r\n{}", "not json");
-        // 帧长度不足：仍然等待后续字节，不恐慌
         assert!(link.feed(bad.as_bytes()).is_ok());
     }
 }

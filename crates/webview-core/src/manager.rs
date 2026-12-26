@@ -736,7 +736,10 @@ impl WebviewManager {
             )
         };
 
-        if visible && (suspended || rec.state.lock().pending_load) {
+        // 不要直接在 `if` 条件里创建守卫：该临时值的生命周期会覆盖整个分支，
+        // 包括其中的 `.await`，从而使 `set_visible` 的 Future 失去 `Send`。
+        let pending_load = rec.state.lock().pending_load;
+        if visible && (suspended || pending_load) {
             // 从未保留上下文的挂起/待加载状态恢复：先恢复渲染器，再重新加载文档。
             if suspended {
                 self.run(rec.handle.resume()).await?;
@@ -744,10 +747,11 @@ impl WebviewManager {
             }
             let html = rec.state.lock().html.clone();
             if let Some(html) = html {
-                let mut st = rec.state.lock();
-                st.load = LoadState::Loading;
-                st.pending_load = false;
-                drop(st);
+                {
+                    let mut st = rec.state.lock();
+                    st.load = LoadState::Loading;
+                    st.pending_load = false;
+                }
                 self.run(rec.handle.load_html(html)).await?;
             }
         }

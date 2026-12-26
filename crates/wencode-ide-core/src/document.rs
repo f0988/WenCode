@@ -605,7 +605,9 @@ impl Document {
             ));
         }
         let bytes = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
-        if bytes.iter().take(8192).any(|b| *b == 0) {
+        // UTF-16 文本的 ASCII 字符天然包含 NUL 字节，带 BOM 的文件应交给解码器判断。
+        let has_utf16_bom = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+        if !has_utf16_bom && bytes.iter().take(8192).any(|b| *b == 0) {
             return Ok(Self::placeholder(
                 path,
                 name,

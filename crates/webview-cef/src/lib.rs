@@ -273,7 +273,7 @@ impl WebviewBackend for CefBackend {
         if let Some(runtime) = &self.runtime {
             return Availability::Available {
                 version: runtime.version(),
-                detail: Some("已注入 CEF 运行时实现".to_string()),
+                detail: "已注入 CEF 运行时实现".to_string(),
             };
         }
         match &self.status {
@@ -325,7 +325,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 默认配置探测不 panic() {
+    fn 默认配置探测不panic() {
         let backend = CefBackend::new();
         assert!(matches!(
             backend.runtime_status(),

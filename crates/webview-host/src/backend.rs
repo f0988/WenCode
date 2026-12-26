@@ -6,9 +6,10 @@
 
 use std::sync::Arc;
 
-use webview_core::backend::{BackendKind, BackendPreference, BackendRegistry, WebviewBackend};
+use webview_core::backend::{BackendPreference, BackendRegistry, WebviewBackend};
 use webview_core::error::{Result, WebviewError};
 use webview_core::mock::MockBackend;
+use webview_core::BackendKind;
 
 /// 解析 `--backend` 参数或 `WENCODE_WEBVIEW_BACKEND` 环境变量。
 pub fn parse_preference(spec: &str) -> Result<BackendPreference> {
