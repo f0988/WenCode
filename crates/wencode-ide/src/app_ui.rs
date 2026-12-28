@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
@@ -50,6 +51,22 @@ impl Drop for TerminalRuntime {
     }
 }
 
+/// 扩展宿主（webview-host）后台线程发回 UI 线程的事件。
+enum HostEvent {
+    /// 宿主 stdout 输出字节（Content-Length 分帧 JSON-RPC）。
+    Output(Vec<u8>),
+    /// 宿主进程退出。
+    Exited(Option<i32>),
+    /// 启动 / 读写 / 解码错误。
+    Error(String),
+}
+
+/// 扩展宿主进程运行时（仅存在于 egui 平台层）。
+struct HostRuntime {
+    stdin: ChildStdin,
+    rx: Receiver<HostEvent>,
+}
+
 /// 工作区文件监视句柄（`notify` 跨平台文件监视）。
 struct WatchHandle {
     _watcher: notify::RecommendedWatcher,
@@ -66,8 +83,12 @@ pub struct WenCodeApp {
     watcher: Option<WatchHandle>,
     watched_root: Option<PathBuf>,
     last_fs_refresh_ms: u64,
-    /// 待发给扩展宿主的 JSON-RPC 帧（平台层接入 stdio 后直接冲刷）。
+    /// 待发给扩展宿主的 JSON-RPC 帧（宿主未就绪时暂存，连接后冲刷）。
     host_outbox: Vec<Vec<u8>>,
+    /// 当前扩展宿主运行时（未启动或已退出时为 None）。
+    host_runtime: Option<HostRuntime>,
+    /// 宿主启动失败后置为 true，避免每帧重试刷屏。
+    host_start_failed: bool,
     /// 当前终端 PTY 运行时（未打开或已失败时为 None）。
     terminal_runtime: Option<TerminalRuntime>,
 }
@@ -104,6 +125,8 @@ impl WenCodeApp {
             watched_root: None,
             last_fs_refresh_ms: 0,
             host_outbox: Vec::new(),
+            host_runtime: None,
+            host_start_failed: false,
             terminal_runtime: None,
         }
     }
@@ -183,6 +206,105 @@ impl WenCodeApp {
         ctx.request_repaint();
     }
 
+    /// 确保扩展宿主进程已启动（懒启动，失败后不重复刷屏重试）。
+    fn ensure_host_runtime(&mut self, ctx: &egui::Context) {
+        if self.host_runtime.is_some() || self.host_start_failed {
+            return;
+        }
+        match spawn_webview_host(ctx.clone()) {
+            Ok(rt) => {
+                self.host_runtime = Some(rt);
+                self.host_start_failed = false;
+                self.push_toast("扩展宿主已启动".to_string(), ToastKind::Info);
+            }
+            Err(err) => {
+                self.host_start_failed = true;
+                self.push_toast(format!("扩展宿主启动失败：{err}"), ToastKind::Error);
+            }
+        }
+    }
+
+    /// 将待发送帧写入宿主 stdin；写入失败时记录错误并丢弃运行时。
+    fn flush_host_outbox(&mut self, ctx: &egui::Context) {
+        if self.host_outbox.is_empty() {
+            return;
+        }
+        let mut write_err: Option<String> = None;
+        if let Some(rt) = self.host_runtime.as_mut() {
+            while let Some(frame) = self.host_outbox.first() {
+                match rt.stdin.write_all(frame).and_then(|_| rt.stdin.flush()) {
+                    Ok(()) => {
+                        self.host_outbox.remove(0);
+                    }
+                    Err(err) => {
+                        write_err = Some(format!("扩展宿主通信失败：{err}"));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = write_err {
+            self.host_runtime = None;
+            self.push_toast(err, ToastKind::Error);
+            ctx.request_repaint();
+        }
+    }
+
+    fn push_toast(&mut self, text: String, kind: ToastKind) {
+        let t = match kind {
+            ToastKind::Error => self.toasts.error(text),
+            ToastKind::Info => self.toasts.info(text),
+        };
+        t.duration(Some(Duration::from_millis(TOAST_DURATION_MS)));
+        t.show_progress_bar(false);
+        t.width(340.0);
+    }
+
+    /// 取出后台宿主线程已到达的事件并喂回核心状态机。
+    fn drain_host_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rt) = &self.host_runtime {
+            while let Ok(ev) = rt.rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        let mut exited = false;
+        for ev in events {
+            match ev {
+                HostEvent::Output(bytes) => {
+                    let fx = {
+                        let mut fx = Vec::new();
+                        self.app.on_host_bytes(&bytes, &mut fx);
+                        fx
+                    };
+                    self.apply_effects(ctx, fx);
+                }
+                HostEvent::Exited(code) => {
+                    exited = true;
+                    self.host_runtime = None;
+                    self.push_toast(
+                        format!(
+                            "扩展宿主已退出{}",
+                            code.map(|c| format!("（code {c}）")).unwrap_or_default()
+                        ),
+                        ToastKind::Error,
+                    );
+                }
+                HostEvent::Error(err) => {
+                    self.push_toast(format!("扩展宿主错误：{err}"), ToastKind::Error);
+                }
+            }
+        }
+        if exited {
+            // 允许后续再次尝试启动（例如用户再次打开扩展视图）。
+            self.host_start_failed = false;
+        }
+        ctx.request_repaint();
+    }
+
     fn apply_effects(&mut self, ctx: &egui::Context, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
@@ -228,9 +350,9 @@ impl WenCodeApp {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!cur));
                 }
                 Effect::HostSend(frame) => {
-                    // 扩展宿主（webview-host）的标准输入管道尚未由平台层接入：
-                    // 先缓存在发件箱中，传输层接好后直接冲刷 [`WenCodeApp::host_outbox`]。
                     self.host_outbox.push(frame);
+                    self.ensure_host_runtime(ctx);
+                    self.flush_host_outbox(ctx);
                     ctx.request_repaint();
                 }
                 Effect::TerminalSpawn { cols, rows, cwd } => {
@@ -299,8 +421,9 @@ impl eframe::App for WenCodeApp {
             self.app.set_metrics(char_width, EDITOR_LINE_HEIGHT);
             self.metrics_initialized = true;
         }
-        // 先处理上一帧之后到达的终端输出 / 退出事件。
+        // 先处理上一帧之后到达的终端 / 扩展宿主输出事件。
         self.drain_terminal_events(ctx);
+        self.drain_host_events(ctx);
         let screen = ctx.screen_rect();
         let now_ms = (ctx.input(|i| i.time) * 1000.0).max(0.0) as u64;
         if (screen.width() - self.app.width).abs() > 0.01
@@ -783,6 +906,129 @@ fn spawn_terminal(
         rx,
         killer,
     })
+}
+
+fn webview_host_program() -> PathBuf {
+    if let Ok(p) = std::env::var("WENCODE_WEBVIEW_HOST") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let name = if cfg!(windows) {
+        "webview-host.exe"
+    } else {
+        "webview-host"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// 启动 webview-host 子进程并创建后台 stdout/stderr/wait 线程。
+fn spawn_webview_host(ctx: egui::Context) -> Result<HostRuntime, String> {
+    let program = webview_host_program();
+    let mut cmd = Command::new(&program);
+    let backend =
+        std::env::var("WENCODE_WEBVIEW_BACKEND").unwrap_or_else(|_| "auto".to_string());
+    cmd.arg("--backend")
+        .arg(backend)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|err| {
+        format!(
+            "无法启动 {}：{err}（可设置 WENCODE_WEBVIEW_HOST 指定路径）",
+            program.display()
+        )
+    })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法获取扩展宿主 stdin".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法获取扩展宿主 stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let (tx, rx) = mpsc::channel::<HostEvent>();
+
+    let tx_out = tx.clone();
+    let ctx_out = ctx.clone();
+    thread::Builder::new()
+        .name("wencode-host-stdout".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx_out.send(HostEvent::Output(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                        ctx_out.request_repaint();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let _ = tx_out.send(HostEvent::Error(format!(
+                            "读取扩展宿主输出失败：{err}"
+                        )));
+                        ctx_out.request_repaint();
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|err| format!("无法创建扩展宿主读取线程：{err}"))?;
+
+    if let Some(mut stderr) = stderr {
+        let ctx_err = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("wencode-host-stderr".to_string())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            // stderr 主要是 tracing 日志；持续排空以避免管道阻塞。
+                            ctx_err.request_repaint();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+    }
+
+    let tx_wait = tx;
+    let ctx_wait = ctx;
+    thread::Builder::new()
+        .name("wencode-host-wait".to_string())
+        .spawn(move || {
+            match child.wait() {
+                Ok(status) => {
+                    let _ = tx_wait.send(HostEvent::Exited(status.code()));
+                }
+                Err(err) => {
+                    let _ = tx_wait.send(HostEvent::Error(format!(
+                        "等待扩展宿主进程失败：{err}"
+                    )));
+                }
+            }
+            ctx_wait.request_repaint();
+        })
+        .map_err(|err| format!("无法创建扩展宿主等待线程：{err}"))?;
+
+    Ok(HostRuntime { stdin, rx })
 }
 
 fn edge_resize_dir(pos: Pos2, rect: egui::Rect, margin: f32) -> Option<ResizeDirection> {

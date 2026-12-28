@@ -46,12 +46,12 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 | 全文搜索 | ◐ | 同步遍历，有文件数 / 大小 / 匹配数上限；忽略规则见 `workspace.rs` |
 | 文件编码 | ◐ | 可读写 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE，保存时按原编码写入同目录临时文件并原子重命名；其它编码（如 GBK）以只读方式打开并提示，避免写回损坏原文件 |
 | 扩展侧栏 / 扩展激活 / 命令贡献 | ⬜ | 侧边栏为静态展示层，未读取已安装扩展、未绑定贡献点 |
-| 扩展宿主与 IDE 主程序的调用链 | ◐ | `crates/wencode-ide-core/src/host_link.rs` 接入了 JSON-RPC 2.0 桥接（Content-Length 分帧、请求序号、能力缓存）；`CommandId::FocusExtensions` 会发出 `host/capabilities`，`Effect::HostSend(Vec<u8>)` 由平台层收进发件箱。宿主进程启动与 stdio 传输尚未接入 |
-| 终端 / 问题 / 输出 / 调试面板 | ⬜ | 标签页为占位提示，未接入真实 shell、LSP 或 DAP |
+| 扩展宿主与 IDE 主程序的调用链 | ◐ | `crates/wencode-ide-core/src/host_link.rs` 接入了 JSON-RPC 2.0 桥接（Content-Length 分帧、请求序号、能力缓存）；`CommandId::FocusExtensions` 会发出 `host/capabilities`；`wencode-ide` 会懒启动 `webview-host`（`WENCODE_WEBVIEW_HOST` / 同目录 / PATH）并通过 stdio Content-Length 帧双向收发。扩展激活、贡献点与状态同步仍未实现 |
+| 集成终端 | ◐ | `crates/wencode-ide-core/src/terminal.rs` 提供基于 PTY 的终端状态机；`wencode-ide` 负责进程启动、读写与渲染。问题 / 输出 / 调试控制台 / 端口面板仍为占位 |
 | Webview 兼容层（`extension-host` + `webview-*`） | ◐ | 仅覆盖 Webview 相关 API；不含 `commands` / `workspace` / `window` 等核心 API |
 | 扩展安全模型 | ◐ | 有 CSP、`localResourceRoots`、归属校验；无扩展沙箱、权限声明与签名校验 |
 | 设置持久化、多窗口、远程开发、国际化 | ⬜ | 界面文案为硬编码中文 |
-| 构建与发布工程化 | ⬜ | 无 CI 流水线、安装器、签名与发布包；Rust 侧尚未经过编译验证 |
+| 构建与发布工程化 | ◐ | 已添加 GitHub Actions CI（Linux/Windows/macOS 运行 `cargo test --workspace --all-targets --locked`，extension-host 运行 Node 测试）；仍无安装器、签名与发布包 |
 
 已知限制：
 
@@ -59,12 +59,12 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
   查找算法已拆到 `crates/wencode-ide-core/src/app_find.rs`，其余待继续按功能拆分。生产路径中只剩
   `crates/wencode-ide-core/src/syntax.rs` 主题回退处一处 `expect`（`syntect` 默认主题集为空时才会触发）。
 - 主程序 `crates/wencode-ide` 不直接依赖 `webview-*`，也不启动 Node 扩展宿主；桥接状态机在
-  `crates/wencode-ide-core/src/host_link.rs`（依赖 `webview-core` 的协议成员），但发件箱
-  `WenCodeApp::host_outbox` 之后还没有真正的 stdio 传输与宿主进程管理，扩展激活、贡献点、
-  状态同步仍未实现。
+  `crates/wencode-ide-core/src/host_link.rs`（依赖 `webview-core` 的协议成员）。GUI 层已可懒启动
+  `webview-host` 并通过 stdio Content-Length 帧收发 `host/capabilities` 等请求，但扩展激活、
+  贡献点、Webview/扩展消息路由与状态同步仍未实现。
 - 搜索与目录读取是同步模型，会占用 UI 线程；大仓库下结果可能被上限截断。
 - `crates/webview-cef` 只是预留接入层，没有真实 CEF 集成。
-- 本仓库的 Rust 侧代码**未经过持续编译与型别检查验证**，首次构建可能会暴露出意外的问题。
+- 已配置 GitHub Actions CI（`cargo test --workspace --all-targets --locked` + extension-host Node 测试）；但不同平台/本地环境仍可能暴露构建或运行时问题。
 
 
 
