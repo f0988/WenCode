@@ -113,6 +113,7 @@ impl IdeApp {
                 .visible_rows()
                 .iter()
                 .any(|row| row.iter().any(|cell| cell.ch != ' ' && cell.ch != '\0')),
+            TerminalMenuAction::ClearTerminal | TerminalMenuAction::RestartTerminal => true,
         }
     }
 
@@ -145,6 +146,24 @@ impl IdeApp {
             }
             TerminalMenuAction::ClearSelection => {
                 self.terminal.clear_selection();
+            }
+            TerminalMenuAction::ClearTerminal => {
+                if self.terminal.is_running() {
+                    // 发送 Ctrl+L 给 shell；同时清理本地选区与回滚视图。
+                    self.terminal.emulator.scroll_to_bottom();
+                    self.terminal.clear_selection();
+                    effects.push(Effect::TerminalWrite(vec![0x0c]));
+                } else {
+                    self.terminal.emulator.reset();
+                    self.terminal.clear_selection();
+                }
+            }
+            TerminalMenuAction::RestartTerminal => {
+                self.terminal.emulator.reset();
+                self.terminal.clear_selection();
+                self.terminal.status = TerminalStatus::NotStarted;
+                self.terminal.focused = true;
+                self.sync_terminal(effects);
             }
         }
     }

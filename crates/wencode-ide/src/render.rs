@@ -2517,6 +2517,8 @@ fn draw_terminal_menu(painter: &Painter, app: &IdeApp, rect: Rect, appear: f32) 
             TerminalMenuAction::Paste => ("粘贴", "Ctrl+V"),
             TerminalMenuAction::SelectAll => ("全选", ""),
             TerminalMenuAction::ClearSelection => ("清除选择", ""),
+            TerminalMenuAction::ClearTerminal => ("清空终端", "Ctrl+L"),
+            TerminalMenuAction::RestartTerminal => ("重启终端", ""),
         };
         let base_fg = if enabled {
             MENU_FG

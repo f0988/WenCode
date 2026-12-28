@@ -294,6 +294,10 @@ pub enum TerminalMenuAction {
     SelectAll,
     /// 清除文本选区。
     ClearSelection,
+    /// 清空终端显示。
+    ClearTerminal,
+    /// 重启终端进程。
+    RestartTerminal,
 }
 
 /// 终端右键上下文菜单的弹出位置。
@@ -312,11 +316,13 @@ pub const TERMINAL_MENU_ITEM_HEIGHT: f32 = 26.0;
 /// 终端右键菜单内边距。
 pub const TERMINAL_MENU_PADDING: f32 = 4.0;
 /// 终端右键菜单项顺序。
-pub const TERMINAL_MENU_ACTIONS: [TerminalMenuAction; 4] = [
+pub const TERMINAL_MENU_ACTIONS: [TerminalMenuAction; 6] = [
     TerminalMenuAction::Copy,
     TerminalMenuAction::Paste,
     TerminalMenuAction::SelectAll,
     TerminalMenuAction::ClearSelection,
+    TerminalMenuAction::ClearTerminal,
+    TerminalMenuAction::RestartTerminal,
 ];
 
 /// 鼠标命中目标。
