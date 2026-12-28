@@ -89,6 +89,9 @@ pub struct WenCodeApp {
     host_runtime: Option<HostRuntime>,
     /// 宿主启动失败后置为 true，避免每帧重试刷屏。
     host_start_failed: bool,
+    /// 后台工作区任务（打开/刷新/搜索）结果通道。
+    workspace_bg_tx: mpsc::Sender<InputEvent>,
+    workspace_bg_rx: Receiver<InputEvent>,
     /// 当前终端 PTY 运行时（未打开或已失败时为 None）。
     terminal_runtime: Option<TerminalRuntime>,
 }
@@ -115,6 +118,7 @@ impl WenCodeApp {
             .with_spacing(8.0)
             .with_padding(egui::vec2(12.0, 10.0))
             .with_default_font(fonts::font_ui(12.5));
+        let (workspace_bg_tx, workspace_bg_rx) = mpsc::channel::<InputEvent>();
         Self {
             app,
             metrics_initialized: false,
@@ -127,6 +131,8 @@ impl WenCodeApp {
             host_outbox: Vec::new(),
             host_runtime: None,
             host_start_failed: false,
+            workspace_bg_tx,
+            workspace_bg_rx,
             terminal_runtime: None,
         }
     }
@@ -260,6 +266,22 @@ impl WenCodeApp {
         t.width(340.0);
     }
 
+    /// 取出后台工作区任务（打开/刷新/搜索）结果并喂回核心状态机。
+    fn drain_workspace_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.workspace_bg_rx.try_recv() {
+            events.push(ev);
+        }
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            let fx = self.app.handle(ev);
+            self.apply_effects(ctx, fx);
+        }
+        ctx.request_repaint();
+    }
+
     /// 取出后台宿主线程已到达的事件并喂回核心状态机。
     fn drain_host_events(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
@@ -355,6 +377,69 @@ impl WenCodeApp {
                     self.flush_host_outbox(ctx);
                     ctx.request_repaint();
                 }
+                Effect::WorkspaceOpen { path, request_id } => {
+                    let tx = self.workspace_bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    let _ = thread::Builder::new()
+                        .name("wencode-open-folder".to_string())
+                        .spawn(move || {
+                            let result = wencode_ide_core::workspace::Workspace::open(&path);
+                            let _ = tx.send(InputEvent::WorkspaceOpened {
+                                request_id,
+                                path,
+                                result,
+                            });
+                            ctx2.request_repaint();
+                        });
+                }
+                Effect::WorkspaceRefresh {
+                    root,
+                    expanded,
+                    request_id,
+                } => {
+                    let tx = self.workspace_bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    let _ = thread::Builder::new()
+                        .name("wencode-refresh-workspace".to_string())
+                        .spawn(move || {
+                            let result: Result<wencode_ide_core::workspace::Workspace, String> = (|| {
+                                let mut ws = wencode_ide_core::workspace::Workspace::open(&root)?;
+                                for p in expanded {
+                                    let _ = ws.expand_dir(&p);
+                                }
+                                Ok(ws)
+                            })();
+                            let _ = tx.send(InputEvent::WorkspaceRefreshed { request_id, result });
+                            ctx2.request_repaint();
+                        });
+                }
+                Effect::WorkspaceSearch {
+                    root,
+                    query,
+                    case_sensitive,
+                    max_matches,
+                    request_id,
+                } => {
+                    let tx = self.workspace_bg_tx.clone();
+                    let ctx2 = ctx.clone();
+                    let _ = thread::Builder::new()
+                        .name("wencode-search".to_string())
+                        .spawn(move || {
+                            let outcome = wencode_ide_core::workspace::search_workspace(
+                                &root,
+                                &query,
+                                case_sensitive,
+                                max_matches,
+                            );
+                            let _ = tx.send(InputEvent::WorkspaceSearchDone {
+                                request_id,
+                                query,
+                                case_sensitive,
+                                outcome,
+                            });
+                            ctx2.request_repaint();
+                        });
+                }
                 Effect::TerminalSpawn { cols, rows, cwd } => {
                     // 先释放旧运行时（Drop 会结束旧 shell），再启动新 PTY。
                     self.terminal_runtime = None;
@@ -421,9 +506,10 @@ impl eframe::App for WenCodeApp {
             self.app.set_metrics(char_width, EDITOR_LINE_HEIGHT);
             self.metrics_initialized = true;
         }
-        // 先处理上一帧之后到达的终端 / 扩展宿主输出事件。
+        // 先处理上一帧之后到达的终端 / 扩展宿主 / 工作区后台任务事件。
         self.drain_terminal_events(ctx);
         self.drain_host_events(ctx);
+        self.drain_workspace_events(ctx);
         let screen = ctx.screen_rect();
         let now_ms = (ctx.input(|i| i.time) * 1000.0).max(0.0) as u64;
         if (screen.width() - self.app.width).abs() > 0.01
@@ -618,7 +704,8 @@ impl eframe::App for WenCodeApp {
         }
         if fs_changed && now_ms.saturating_sub(self.last_fs_refresh_ms) > 350 {
             self.last_fs_refresh_ms = now_ms;
-            self.app.refresh_from_disk();
+            let fx = self.app.refresh_from_disk();
+            self.apply_effects(ctx, fx);
         }
 
         // 待展示通知交给 egui-notify 渲染

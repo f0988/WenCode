@@ -16,7 +16,7 @@ use crate::layout::*;
 use crate::syntax::HighlightCache;
 use crate::terminal::{TerminalState, TerminalStatus};
 use crate::theme::*;
-use crate::workspace::{search_workspace, strip_verbatim, TreeRow, Workspace};
+use crate::workspace::{strip_verbatim, TreeRow, Workspace};
 
 /// 光标闪烁周期（毫秒）。
 pub const BLINK_INTERVAL_MS: u64 = 530;
@@ -550,6 +550,35 @@ pub enum Effect {
     ToggleMaximizeWindow,
     /// 向扩展宿主 / Webview 宿主发送一帧 JSON-RPC 请求（已含 `Content-Length` 头）。
     HostSend(Vec<u8>),
+    /// 在后台打开文件夹（目录扫描）。
+    WorkspaceOpen {
+        /// 目标路径。
+        path: PathBuf,
+        /// 请求序号（用于丢弃过期结果）。
+        request_id: u64,
+    },
+    /// 在后台刷新工作区目录（保留展开状态）。
+    WorkspaceRefresh {
+        /// 工作区根目录。
+        root: PathBuf,
+        /// 需要恢复展开的目录路径。
+        expanded: Vec<PathBuf>,
+        /// 请求序号（用于丢弃过期结果）。
+        request_id: u64,
+    },
+    /// 在后台执行全文搜索。
+    WorkspaceSearch {
+        /// 工作区根目录。
+        root: PathBuf,
+        /// 查询文本。
+        query: String,
+        /// 是否区分大小写。
+        case_sensitive: bool,
+        /// 最大匹配数。
+        max_matches: usize,
+        /// 请求序号（用于丢弃过期结果）。
+        request_id: u64,
+    },
     /// 启动终端 PTY 进程。
     TerminalSpawn {
         /// 初始列数。
@@ -650,6 +679,33 @@ pub enum InputEvent {
     TerminalExited(Option<i32>),
     /// 终端启动 / 通信错误。
     TerminalError(String),
+    /// 后台打开文件夹完成。
+    WorkspaceOpened {
+        /// 请求序号。
+        request_id: u64,
+        /// 目标路径。
+        path: PathBuf,
+        /// 打开的工作区（失败时为错误信息）。
+        result: Result<crate::workspace::Workspace, String>,
+    },
+    /// 后台刷新工作区目录完成。
+    WorkspaceRefreshed {
+        /// 请求序号。
+        request_id: u64,
+        /// 刷新后的工作区（失败时为错误信息）。
+        result: Result<crate::workspace::Workspace, String>,
+    },
+    /// 后台全文搜索完成。
+    WorkspaceSearchDone {
+        /// 请求序号。
+        request_id: u64,
+        /// 查询文本。
+        query: String,
+        /// 是否区分大小写。
+        case_sensitive: bool,
+        /// 搜索结果。
+        outcome: crate::workspace::SearchOutcome,
+    },
 }
 
 // ------------------------------------------------------------------ 状态结构
@@ -723,6 +779,10 @@ pub struct SearchState {
     pub scroll_y: f32,
     /// 匹配总数。
     pub total_matches: usize,
+    /// 最近一次发起的后台搜索请求序号。
+    pub request_id: u64,
+    /// 是否有后台搜索正在进行。
+    pub pending: bool,
 }
 
 /// 查找 / 替换浮层中当前聚焦的输入框。
@@ -946,6 +1006,10 @@ pub struct IdeApp {
     pub explorer: ExplorerState,
     /// 搜索状态。
     pub search: SearchState,
+    /// 最近一次打开工作区的后台请求序号。
+    pub workspace_open_request: u64,
+    /// 最近一次刷新工作区目录的后台请求序号。
+    pub workspace_refresh_request: u64,
     /// 编辑器内查找 / 替换状态。
     pub find: FindState,
     /// 命令面板。
@@ -995,6 +1059,7 @@ pub struct IdeApp {
     base_char_width: f32,
     base_line_height: f32,
     untitled_counter: u32,
+    pending_bg_effects: Vec<Effect>,
 }
 
 impl IdeApp {
@@ -1020,6 +1085,8 @@ impl IdeApp {
                 rows: Vec::new(),
             },
             search: SearchState::default(),
+            workspace_open_request: 0,
+            workspace_refresh_request: 0,
             find: FindState::default(),
             palette: None,
             menu_open: None,
@@ -1046,6 +1113,7 @@ impl IdeApp {
             base_char_width: 8.0,
             base_line_height: EDITOR_LINE_HEIGHT,
             untitled_counter: 0,
+            pending_bg_effects: Vec::new(),
         };
         app.log("WenCode 主界面已启动（原生跨平台 IDE 外壳）".to_string());
         app.relayout();
@@ -2246,6 +2314,87 @@ impl IdeApp {
                     self.handle_paste(&text);
                 }
             }
+            InputEvent::WorkspaceOpened {
+                request_id,
+                path,
+                result,
+            } => {
+                if request_id == self.workspace_open_request {
+                    match result {
+                        Ok(ws) => {
+                            self.log(format!("已打开文件夹：{}", ws.root.display()));
+                            if let Some(branch) = &ws.git_branch {
+                                self.log(format!("Git 分支：{branch}"));
+                            }
+                            self.workspace = Some(ws);
+                            self.explorer.selected = None;
+                            self.explorer.scroll_y = 0.0;
+                            self.explorer.folder_expanded = true;
+                            self.sidebar_view = SidebarView::Explorer;
+                            self.sidebar_visible = true;
+                            self.search.query.clear();
+                            self.search.groups.clear();
+                            self.search.searched = false;
+                            self.search.truncated = false;
+                            self.search.total_matches = 0;
+                            self.search.scroll_y = 0.0;
+                            self.search.pending = false;
+                            self.refresh_rows();
+                        }
+                        Err(err) => {
+                            self.toast_error(format!("打开文件夹失败（{}）：{err}", path.display()));
+                        }
+                    }
+                }
+            }
+            InputEvent::WorkspaceRefreshed { request_id, result } => {
+                if request_id == self.workspace_refresh_request {
+                    match result {
+                        Ok(ws) => {
+                            self.workspace = Some(ws);
+                            self.refresh_rows();
+                            // 目录刷新完成后，继续按原逻辑重载磁盘上已变更且无未保存修改的文件。
+                            self.reload_open_files_from_disk();
+                            // 若当前有搜索条件，重新触发后台搜索。
+                            if !self.search.query.is_empty() {
+                                self.schedule_search();
+                            }
+                        }
+                        Err(err) => {
+                            self.log(format!("[工作区] 刷新失败：{err}"));
+                        }
+                    }
+                }
+            }
+            InputEvent::WorkspaceSearchDone {
+                request_id,
+                query,
+                case_sensitive,
+                outcome,
+            } => {
+                if request_id == self.search.request_id
+                    && query == self.search.query
+                    && case_sensitive == self.search.case_sensitive
+                {
+                    self.search.total_matches =
+                        outcome.results.iter().map(|r| r.matches.len()).sum();
+                    self.search.truncated = outcome.truncated;
+                    self.search.groups = outcome
+                        .results
+                        .into_iter()
+                        .map(|r| SearchFileGroup {
+                            path: r.path,
+                            name: r.name,
+                            rel_dir: r.rel_dir,
+                            matches: r.matches,
+                            collapsed: false,
+                        })
+                        .collect();
+                    self.search.searched = true;
+                    self.search.pending = false;
+                    self.search.scroll_y = 0.0;
+                }
+            }
             InputEvent::TerminalOutput(bytes) => {
                 let replies = self.terminal.emulator.feed(&bytes);
                 // 新输出会移动甚至挤掉历史行，选区坐标不再可信；拖动选择期间暂时保留。
@@ -2293,6 +2442,7 @@ impl IdeApp {
         self.relayout();
         self.clamp_scrolls();
         self.sync_terminal(&mut effects);
+        effects.extend(std::mem::take(&mut self.pending_bg_effects));
         effects
     }
 
@@ -2699,11 +2849,11 @@ impl IdeApp {
             }
             Hit::SearchClear => {
                 self.search.query.clear();
-                self.run_search();
+                self.schedule_search();
             }
             Hit::SearchCaseToggle => {
                 self.search.case_sensitive = !self.search.case_sensitive;
-                self.run_search();
+                self.schedule_search();
             }
             Hit::FindInput => {
                 self.find.focus = FindFocus::Query;
@@ -3068,7 +3218,7 @@ impl IdeApp {
             match key {
                 Key::Backspace => {
                     self.search.query.pop();
-                    self.run_search();
+                    self.schedule_search();
                 }
                 Key::Enter => self.search.focused = false,
                 _ => {}
@@ -3241,7 +3391,7 @@ impl IdeApp {
         }
         if self.search.focused && self.sidebar_visible && self.sidebar_view == SidebarView::Search {
             self.search.query.push_str(&clean);
-            self.run_search();
+            self.schedule_search();
             return effects;
         }
         if let Some(idx) = self.active_tab {
@@ -3279,7 +3429,7 @@ impl IdeApp {
         if self.search.focused && self.sidebar_visible && self.sidebar_view == SidebarView::Search {
             let clean: String = text.chars().filter(|c| !c.is_control()).collect();
             self.search.query.push_str(&clean);
-            self.run_search();
+            self.schedule_search();
             return;
         }
         if let Some(idx) = self.active_tab {
@@ -3696,40 +3846,27 @@ impl IdeApp {
 
     /// 打开文件夹作为工作区。
     pub fn open_folder(&mut self, path: &Path) -> Vec<Effect> {
-        match Workspace::open(path) {
-            Ok(ws) => {
-                self.log(format!("已打开文件夹：{}", ws.root.display()));
-                if let Some(branch) = &ws.git_branch {
-                    self.log(format!("Git 分支：{branch}"));
-                }
-                self.workspace = Some(ws);
-                self.explorer.selected = None;
-                self.explorer.scroll_y = 0.0;
-                self.explorer.folder_expanded = true;
-                self.sidebar_view = SidebarView::Explorer;
-                self.sidebar_visible = true;
-                self.search.query.clear();
-                self.search.groups.clear();
-                self.search.searched = false;
-                self.search.truncated = false;
-                self.search.total_matches = 0;
-                self.search.scroll_y = 0.0;
-                self.refresh_rows();
-                self.relayout();
-                self.clamp_scrolls();
-            }
-            Err(err) => self.toast_error(err),
-        }
-        Vec::new()
+        self.workspace_open_request = self.workspace_open_request.wrapping_add(1);
+        self.log(format!("正在打开文件夹：{}", path.display()));
+        vec![Effect::WorkspaceOpen {
+            path: path.to_path_buf(),
+            request_id: self.workspace_open_request,
+        }]
     }
 
-    /// 磁盘内容变化后刷新：重读工作区目录（保留展开状态）、刷新 Git 分支，
-    /// 并重新加载磁盘上已修改且当前没有未保存改动的打开文件。
-    pub fn refresh_from_disk(&mut self) {
-        if let Some(ws) = self.workspace.as_mut() {
-            ws.refresh();
-        }
-        self.refresh_rows();
+    /// 磁盘内容变化后刷新：后台重读工作区目录（保留展开状态），
+    /// 并立即重载磁盘上已修改且当前没有未保存改动的打开文件。
+    pub fn refresh_from_disk(&mut self) -> Vec<Effect> {
+        self.reload_open_files_from_disk();
+        self.schedule_workspace_refresh();
+        let effects = std::mem::take(&mut self.pending_bg_effects);
+        self.relayout();
+        self.clamp_scrolls();
+        effects
+    }
+
+    /// 重载磁盘上已变更且无未保存修改的已打开文件（同步，小量 IO）。
+    fn reload_open_files_from_disk(&mut self) {
         let mut reloaded: Vec<String> = Vec::new();
         for i in 0..self.tabs.len() {
             if self.tabs[i].doc.modified || self.tabs[i].doc.read_only {
@@ -3771,11 +3908,53 @@ impl IdeApp {
         for name in reloaded {
             self.log(format!("文件已在磁盘上更改，已重新加载：{name}"));
         }
-        self.relayout();
-        self.clamp_scrolls();
         if self.find.open {
             self.refresh_find_matches();
         }
+    }
+
+    fn schedule_search(&mut self) {
+        let query = self.search.query.clone();
+        if query.is_empty() {
+            self.search.groups.clear();
+            self.search.searched = false;
+            self.search.truncated = false;
+            self.search.total_matches = 0;
+            self.search.scroll_y = 0.0;
+            self.search.pending = false;
+            return;
+        }
+        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
+            self.search.groups.clear();
+            self.search.searched = true;
+            self.search.truncated = false;
+            self.search.total_matches = 0;
+            self.search.pending = false;
+            return;
+        };
+        self.search.request_id = self.search.request_id.wrapping_add(1);
+        self.search.pending = true;
+        self.pending_bg_effects.push(Effect::WorkspaceSearch {
+            root,
+            query,
+            case_sensitive: self.search.case_sensitive,
+            max_matches: 200,
+            request_id: self.search.request_id,
+        });
+    }
+
+    fn schedule_workspace_refresh(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let mut expanded = Vec::new();
+        crate::workspace::collect_expanded(&ws.root_node, &mut expanded);
+        self.workspace_refresh_request = self.workspace_refresh_request.wrapping_add(1);
+        self.pending_bg_effects.push(Effect::WorkspaceRefresh {
+            root: ws.root.clone(),
+            expanded,
+            request_id: self.workspace_refresh_request,
+        });
     }
 
     fn toggle_dir(&mut self, path: &Path) {
@@ -4360,40 +4539,6 @@ impl IdeApp {
 
     // ------------------------------------------------------------ 搜索
 
-    fn run_search(&mut self) {
-        let query = self.search.query.clone();
-        if query.is_empty() {
-            self.search.groups.clear();
-            self.search.searched = false;
-            self.search.truncated = false;
-            self.search.total_matches = 0;
-            self.search.scroll_y = 0.0;
-            return;
-        }
-        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
-            self.search.groups.clear();
-            self.search.searched = true;
-            self.search.truncated = false;
-            self.search.total_matches = 0;
-            return;
-        };
-        let outcome = search_workspace(&root, &query, self.search.case_sensitive, 200);
-        self.search.total_matches = outcome.results.iter().map(|r| r.matches.len()).sum();
-        self.search.truncated = outcome.truncated;
-        self.search.groups = outcome
-            .results
-            .into_iter()
-            .map(|r| SearchFileGroup {
-                path: r.path,
-                name: r.name,
-                rel_dir: r.rel_dir,
-                matches: r.matches,
-                collapsed: false,
-            })
-            .collect();
-        self.search.searched = true;
-        self.search.scroll_y = 0.0;
-    }
 }
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 | 文本编辑、撤销重做、行编辑、选区 | ◐ | 基于 `cosmic-text` 编辑内核（`Editor` 缓冲与基于变更的撤销重做，最多 300 条变更 / 48 MB）；文档对外仍提供按行接口，高亮与渲染尚未直接复用内核布局 |
 | 语法高亮 | ◐ | `syntect` 逐行缓存，不是增量 / 语义高亮 |
 | 资源管理器文件树 | ◐ | 懒加载，`MAX_DIR_ENTRIES = 2000` 截断 |
-| 全文搜索 | ◐ | 同步遍历，有文件数 / 大小 / 匹配数上限；忽略规则见 `workspace.rs` |
+| 全文搜索 | ◐ | 后台线程执行（请求序号防过期结果），有文件数 / 大小 / 匹配数上限；忽略规则见 `workspace.rs` |
 | 文件编码 | ◐ | 可读写 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE，保存时按原编码写入同目录临时文件并原子重命名；其它编码（如 GBK）以只读方式打开并提示，避免写回损坏原文件 |
 | 扩展侧栏 / 扩展激活 / 命令贡献 | ⬜ | 侧边栏为静态展示层，未读取已安装扩展、未绑定贡献点 |
 | 扩展宿主与 IDE 主程序的调用链 | ◐ | `crates/wencode-ide-core/src/host_link.rs` 接入了 JSON-RPC 2.0 桥接（Content-Length 分帧、请求序号、能力缓存）；`CommandId::FocusExtensions` 会发出 `host/capabilities`；`wencode-ide` 会懒启动 `webview-host`（`WENCODE_WEBVIEW_HOST` / 同目录 / PATH）并通过 stdio Content-Length 帧双向收发。扩展激活、贡献点与状态同步仍未实现 |
@@ -62,7 +62,7 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
   `crates/wencode-ide-core/src/host_link.rs`（依赖 `webview-core` 的协议成员）。GUI 层已可懒启动
   `webview-host` 并通过 stdio Content-Length 帧收发 `host/capabilities` 等请求，但扩展激活、
   贡献点、Webview/扩展消息路由与状态同步仍未实现。
-- 搜索与目录读取是同步模型，会占用 UI 线程；大仓库下结果可能被上限截断。
+- 工作区搜索与文件夹打开/刷新已改为后台任务；但资源管理器展开单个目录时的懒加载仍是同步读取。大仓库下结果可能被上限截断。
 - `crates/webview-cef` 只是预留接入层，没有真实 CEF 集成。
 - 已配置 GitHub Actions CI（`cargo test --workspace --all-targets --locked` + extension-host Node 测试）；但不同平台/本地环境仍可能暴露构建或运行时问题。
 

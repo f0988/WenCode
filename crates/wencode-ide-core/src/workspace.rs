@@ -228,7 +228,8 @@ fn collect_rows(node: &FileNode, depth: usize, out: &mut Vec<TreeRow>) {
     }
 }
 
-fn collect_expanded(node: &FileNode, out: &mut Vec<PathBuf>) {
+/// 收集已展开的文件夹路径。
+pub(crate) fn collect_expanded(node: &FileNode, out: &mut Vec<PathBuf>) {
     if let Some(children) = &node.children {
         for child in children {
             if child.is_dir && child.expanded {
@@ -239,7 +240,8 @@ fn collect_expanded(node: &FileNode, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn expand_path(node: &mut FileNode, path: &Path) -> bool {
+/// 展开指定路径（若存在）。
+pub(crate) fn expand_path(node: &mut FileNode, path: &Path) -> bool {
     if node.path == path && node.is_dir {
         node.expanded = true;
         if node.children.is_none() {
