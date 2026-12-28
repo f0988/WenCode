@@ -246,6 +246,17 @@ impl Layout {
 /// 标题栏各控件矩形：`(侧栏开关, 面板开关, 最小化, 最大化, 关闭)`。
 pub fn title_bar_controls(title_bar: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
     let h = title_bar.h;
+    if cfg!(target_os = "macos") {
+        // macOS 交通灯在左侧：关闭 / 最小化 / 放大。
+        let y = title_bar.y;
+        let slot = 28.0;
+        let close = Rect::new(title_bar.x + 8.0, y, slot, h);
+        let min = Rect::new(close.right(), y, slot, h);
+        let max = Rect::new(min.right(), y, slot, h);
+        let panel_toggle = Rect::new(title_bar.right() - TITLE_ACTION_WIDTH, y, TITLE_ACTION_WIDTH, h);
+        let sidebar_toggle = Rect::new(panel_toggle.x - TITLE_ACTION_WIDTH, y, TITLE_ACTION_WIDTH, h);
+        return (sidebar_toggle, panel_toggle, min, max, close);
+    }
     let close = Rect::new(title_bar.right() - WINDOW_CONTROL_WIDTH, title_bar.y, WINDOW_CONTROL_WIDTH, h);
     let max = Rect::new(close.x - WINDOW_CONTROL_WIDTH, title_bar.y, WINDOW_CONTROL_WIDTH, h);
     let min = Rect::new(max.x - WINDOW_CONTROL_WIDTH, title_bar.y, WINDOW_CONTROL_WIDTH, h);
@@ -256,7 +267,12 @@ pub fn title_bar_controls(title_bar: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
 
 /// 标题栏菜单项矩形。
 pub fn menu_title_rects(title_bar: Rect, titles: &[&str]) -> Vec<Rect> {
-    let mut x = title_bar.x + 8.0;
+    let start_x = if cfg!(target_os = "macos") {
+        title_bar.x + 8.0 + 28.0 * 3.0 + 12.0
+    } else {
+        title_bar.x + 8.0
+    };
+    let mut x = start_x;
     let mut out = Vec::with_capacity(titles.len());
     for title in titles {
         let w = estimate_text_width(title, 13.0) + 16.0;

@@ -307,27 +307,99 @@ fn draw_title_bar(painter: &Painter, app: &IdeApp, maximized: bool) {
     }
 
     // 窗口控制按钮
-    for (rect, control) in [
-        (min, WindowControl::Minimize),
-        (max, WindowControl::Maximize),
-        (close, WindowControl::Close),
-    ] {
-        let t = hover_t(painter, app, &Hit::WindowControl(control));
-        let is_close = control == WindowControl::Close;
-        if t > 0.001 {
-            fill_t(
-                painter,
-                rect,
-                if is_close { CLOSE_HOVER_BG } else { TITLE_BAR_HOVER },
-                t,
-            );
+    if cfg!(target_os = "macos") {
+        let any_hover = hover_t(painter, app, &Hit::WindowControl(WindowControl::Close)) > 0.001
+            || hover_t(painter, app, &Hit::WindowControl(WindowControl::Minimize)) > 0.001
+            || hover_t(painter, app, &Hit::WindowControl(WindowControl::Maximize)) > 0.001;
+        for (rect, control) in [
+            (close, WindowControl::Close),
+            (min, WindowControl::Minimize),
+            (max, WindowControl::Maximize),
+        ] {
+            let t = hover_t(painter, app, &Hit::WindowControl(control));
+            draw_macos_window_control(painter, rect, control, maximized, t, any_hover);
         }
-        let fg = if is_close {
-            mix_color(TITLE_BAR_FG, CLOSE_HOVER_FG, t)
-        } else {
-            TITLE_BAR_FG
-        };
-        draw_window_control(painter, rect, control, maximized, fg);
+    } else {
+        for (rect, control) in [
+            (min, WindowControl::Minimize),
+            (max, WindowControl::Maximize),
+            (close, WindowControl::Close),
+        ] {
+            let t = hover_t(painter, app, &Hit::WindowControl(control));
+            let is_close = control == WindowControl::Close;
+            if t > 0.001 {
+                fill_t(
+                    painter,
+                    rect,
+                    if is_close { CLOSE_HOVER_BG } else { TITLE_BAR_HOVER },
+                    t,
+                );
+            }
+            let fg = if is_close {
+                mix_color(TITLE_BAR_FG, CLOSE_HOVER_FG, t)
+            } else {
+                TITLE_BAR_FG
+            };
+            draw_window_control(painter, rect, control, maximized, fg);
+        }
+    }
+}
+
+/// macOS 交通灯窗口控制按钮（左侧彩色圆点）。
+fn draw_macos_window_control(
+    painter: &Painter,
+    rect: Rect,
+    control: WindowControl,
+    maximized: bool,
+    hover: f32,
+    group_hover: bool,
+) {
+    let c = Pos2::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    let (base, border) = match control {
+        WindowControl::Close => (egui::Color32::from_rgb(0xFF, 0x5F, 0x57), egui::Color32::from_rgb(0xE0, 0x44, 0x3E)),
+        WindowControl::Minimize => (egui::Color32::from_rgb(0xFE, 0xBC, 0x2E), egui::Color32::from_rgb(0xD8, 0x9E, 0x24)),
+        WindowControl::Maximize => (egui::Color32::from_rgb(0x28, 0xC8, 0x40), egui::Color32::from_rgb(0x1A, 0xAB, 0x29)),
+    };
+    // 按下/悬停时略微加深
+    let fill = if hover > 0.001 {
+        egui::Color32::from_rgb(
+            (base.r() as f32 * 0.82) as u8,
+            (base.g() as f32 * 0.82) as u8,
+            (base.b() as f32 * 0.82) as u8,
+        )
+    } else {
+        base
+    };
+    painter.circle_filled(c, 6.0, fill);
+    painter.circle_stroke(c, 6.0, Stroke::new(0.5, border));
+
+    // macOS 风格：鼠标进入任一交通灯时显示符号
+    if group_hover {
+        let glyph = egui::Color32::from_rgba_unmultiplied(60, 30, 20, 180);
+        let stroke = Stroke::new(1.0, glyph);
+        match control {
+            WindowControl::Close => {
+                painter.line_segment([pos(c.x - 2.5, c.y - 2.5), pos(c.x + 2.5, c.y + 2.5)], stroke);
+                painter.line_segment([pos(c.x + 2.5, c.y - 2.5), pos(c.x - 2.5, c.y + 2.5)], stroke);
+            }
+            WindowControl::Minimize => {
+                painter.line_segment([pos(c.x - 3.0, c.y), pos(c.x + 3.0, c.y)], stroke);
+            }
+            WindowControl::Maximize => {
+                if maximized {
+                    // 还原：两个小三角感的简化为双对角
+                    painter.line_segment([pos(c.x - 2.5, c.y - 0.5), pos(c.x - 0.5, c.y - 2.5)], stroke);
+                    painter.line_segment([pos(c.x + 0.5, c.y + 2.5), pos(c.x + 2.5, c.y + 0.5)], stroke);
+                } else {
+                    // 放大：斜向双箭头简化为对角线
+                    painter.line_segment([pos(c.x - 2.0, c.y + 2.0), pos(c.x + 2.0, c.y - 2.0)], stroke);
+                    painter.line_segment([pos(c.x - 2.5, c.y - 1.0), pos(c.x - 2.5, c.y - 2.5)], stroke);
+                    painter.line_segment([pos(c.x - 2.5, c.y - 2.5), pos(c.x - 1.0, c.y - 2.5)], stroke);
+                    painter.line_segment([pos(c.x + 2.5, c.y + 1.0), pos(c.x + 2.5, c.y + 2.5)], stroke);
+                    painter.line_segment([pos(c.x + 2.5, c.y + 2.5), pos(c.x + 1.0, c.y + 2.5)], stroke);
+                }
+            }
+        }
     }
 }
 
