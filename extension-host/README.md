@@ -281,6 +281,17 @@ node examples/basic.js path/to/webview-host auto
 
 示例运行 30 秒后自动销毁面板并关闭宿主进程。
 
+
+## 扩展商店与安装
+
+- 默认扩展商店为 Open VSX，可通过环境变量 `WENCODE_MARKETPLACE=marketplace` 切换到 Microsoft Marketplace；`WENCODE_MARKETPLACE_URL` 可覆盖 Open VSX 基地址。
+- 新增 RPC 方法：
+  - `gallery/search`：参数 `{ query, pageSize?, offset? }`，返回归一化扩展列表。
+  - `extension/install`：参数 `{ extensionId, version? }`，下载 VSIX 并解压安装到安装目录，返回新扩展 descriptor。
+  - `extension/uninstall`：参数 `{ extensionId }`，仅允许卸载安装目录内的扩展。
+- CLI 新增 `--install-dir`；默认安装目录为 `~/.wencode/extensions`（或 `WENCODE_EXTENSIONS_INSTALL_DIR`）。
+- 安装实现不依赖第三方 npm 包：使用 Node 内置 `fetch` 下载、纯 JS 解析 ZIP/VSIX，并做路径穿越/大小限制校验。
+
 ## 运行测试
 
 依赖 Node.js ≥ 18：

@@ -10,6 +10,8 @@ const { RpcConnection, RpcError, RPC_CODES } = require('./rpc');
 const { Uri } = require('./uri');
 const { Disposable } = require('./event');
 const { API_VERSION, Memento, createVscodeApi, installVscodeResolver } = require('./extension-api');
+const { GalleryClient, GalleryError } = require('./gallery');
+const { defaultInstallDir, installVsix, uninstallExtension, InstallError, isPathInside } = require('./installer');
 
 const PROTOCOL_VERSION = 1;
 const HOST_VERSION = '0.1.0';
@@ -30,6 +32,7 @@ function buildExtensionRoots({
   extensionDirs = [],
   builtinDir = DEFAULT_BUILTIN_DIR,
   includeUserExtensions = true,
+  installDir = null,
 } = {}) {
   const roots = [];
   if (builtinDir) roots.push(path.resolve(builtinDir));
@@ -38,6 +41,7 @@ function buildExtensionRoots({
   }
   if (workspaceRoot) roots.push(path.join(path.resolve(workspaceRoot), '.wencode', 'extensions'));
   if (includeUserExtensions) roots.push(path.join(os.homedir(), '.wencode', 'extensions'));
+  if (installDir) roots.push(path.resolve(installDir));
   return Array.from(new Set(roots));
 }
 
@@ -102,11 +106,15 @@ class ExtensionHost {
   constructor(options = {}) {
     const { connection = null, onShutdown = null, onLog = null, apiVersion = API_VERSION } = options;
     this.connection = connection;
-    this.roots = options.roots ? options.roots.map((root) => path.resolve(root)) : buildExtensionRoots(options);
+    this.installDir = path.resolve(options.installDir || defaultInstallDir());
+    this.roots = options.roots ? options.roots.map((root) => path.resolve(root)) : buildExtensionRoots({ ...options, installDir: this.installDir });
+    if (!this.roots.includes(this.installDir)) this.roots.push(this.installDir);
     this.workspaceRoot = options.workspaceRoot ? path.resolve(options.workspaceRoot) : null;
     this.apiVersion = apiVersion;
     this.onShutdown = onShutdown;
     this.onLog = typeof onLog === 'function' ? onLog : (message) => process.stderr.write(`[wencode-extension-host] ${message}\n`);
+    this.gallery = options.gallery || new GalleryClient(options.galleryOptions || {});
+    this.fetchImpl = options.fetchImpl || globalThis.fetch;
     this._extensions = new Map();
     this._scannedManifests = new Set();
     this._registeredCommands = new Map();
@@ -117,6 +125,7 @@ class ExtensionHost {
     this._shutdownPromise = null;
     this._shutdownDone = false;
     this._startupStarted = false;
+    this._installQueue = Promise.resolve();
   }
 
   start() {
@@ -149,6 +158,9 @@ class ExtensionHost {
         commands: true,
         editorInsert: true,
         commandNotifications: true,
+        gallery: true,
+        install: true,
+        uninstall: true,
       },
     };
   }
@@ -364,6 +376,131 @@ class ExtensionHost {
     return Array.from(this._registeredCommands.keys());
   }
 
+  _extensionRootForId(extensionId) {
+    const extension = this._extensions.get(extensionId);
+    return extension ? extension.packagePath : null;
+  }
+
+  async _deactivateExtension(extension, options = {}) {
+    if (!extension) return;
+    if (extension.activatingPromise) {
+      try { await extension.activatingPromise; } catch {}
+    }
+    if (extension.status === 'active' || extension.status === 'activating') {
+      try {
+        if (extension.exports && typeof extension.exports.deactivate === 'function') {
+          await extension.exports.deactivate();
+        }
+      } catch (error) {
+        this.log(`停用扩展 ${extension.id} 失败：${errorMessage(error)}`);
+      }
+    }
+    this._disposeContext(extension, extension.context);
+    extension.context = null;
+    extension.api = null;
+    extension.exports = null;
+    extension.status = 'inactive';
+    extension.error = null;
+    this._activeOrder = this._activeOrder.filter((id) => id !== extension.id);
+    // 移除该扩展 main 的 require 缓存，确保重装后加载新代码。
+    if (extension.mainPath) {
+      try {
+        const resolved = require.resolve(extension.mainPath);
+        delete require.cache[resolved];
+      } catch {}
+    }
+    if (options.remove) {
+      this._extensions.delete(extension.id);
+      if (extension.packagePath) this._scannedManifests.delete(path.join(extension.packagePath, 'package.json'));
+    }
+  }
+
+  async _searchGallery(params) {
+    const query = params && typeof params === 'object' && typeof params.query === 'string' ? params.query : '';
+    const pageSize = params && typeof params === 'object' ? params.pageSize : undefined;
+    const offset = params && typeof params === 'object' ? params.offset : undefined;
+    try {
+      return await this.gallery.search(query, { pageSize, offset });
+    } catch (error) {
+      const message = errorMessage(error);
+      throw new RpcError({ code: RPC_CODES.INTERNAL_ERROR, message: `搜索扩展商店失败：${message}` });
+    }
+  }
+
+  async _installExtension(params) {
+    const extensionId = params && typeof params === 'object' && typeof params.extensionId === 'string' ? params.extensionId.trim() : '';
+    const version = params && typeof params === 'object' && typeof params.version === 'string' ? params.version.trim() : '';
+    if (!extensionId) throw new RpcError({ code: RPC_CODES.INVALID_PARAMS, message: 'extensionId 必须是非空字符串' });
+    const run = async () => {
+      let resolved;
+      try {
+        resolved = await this.gallery.resolve(extensionId, version || undefined);
+      } catch (error) {
+        throw new RpcError({ code: RPC_CODES.INTERNAL_ERROR, message: `解析扩展下载信息失败：${errorMessage(error)}` });
+      }
+      if (!resolved || !resolved.downloadUrl) {
+        throw new RpcError({ code: RPC_CODES.INTERNAL_ERROR, message: `扩展没有可用的下载地址：${extensionId}` });
+      }
+      const existing = this._extensions.get(extensionId) || this._extensions.get(resolved.id);
+      if (existing) {
+        await this._deactivateExtension(existing, { remove: true });
+      }
+      let installed;
+      try {
+        installed = await installVsix({
+          downloadUrl: resolved.downloadUrl,
+          installDir: this.installDir,
+          expectedId: resolved.id || extensionId,
+          expectedVersion: resolved.version || version || null,
+          fetchImpl: this.fetchImpl,
+          readManifest,
+          gallery: resolved.gallery || this.gallery.provider || 'unknown',
+        });
+      } catch (error) {
+        throw new RpcError({ code: RPC_CODES.INTERNAL_ERROR, message: `安装扩展失败：${errorMessage(error)}` });
+      }
+      // 新目录需要被扫描到；discover() 会跳过旧 packagePath，但新安装路径不同。
+      this.discover();
+      const extension = this._extensions.get(installed.manifest.id) || this._extensions.get(extensionId);
+      if (!extension) {
+        throw new RpcError({ code: RPC_CODES.INTERNAL_ERROR, message: `扩展安装完成，但未能加载清单：${extensionId}` });
+      }
+      this._didChange(extension);
+      return { extension: this.descriptor(extension), installedPath: installed.extensionDir };
+    };
+    const queued = this._installQueue.then(run, run);
+    this._installQueue = queued.catch(() => {});
+    return queued;
+  }
+
+  async _uninstallExtension(params) {
+    const extensionId = params && typeof params === 'object' && typeof params.extensionId === 'string' ? params.extensionId.trim() : '';
+    if (!extensionId) throw new RpcError({ code: RPC_CODES.INVALID_PARAMS, message: 'extensionId 必须是非空字符串' });
+    const run = async () => {
+      const extension = this._extensions.get(extensionId);
+      if (!extension) {
+        // 可能已从磁盘删除但仍在列表外；尝试按 id 清理安装目录。
+        await uninstallExtension({ installDir: this.installDir, extensionId, readManifest });
+        return { ok: true, extensionId };
+      }
+      const targetDir = extension.packagePath;
+      if (!isPathInside(this.installDir, targetDir)) {
+        throw new RpcError({ code: RPC_CODES.INVALID_PARAMS, message: `只能卸载安装目录内的扩展：${extensionId}` });
+      }
+      await this._deactivateExtension(extension, { remove: true });
+      try {
+        await uninstallExtension({ installDir: this.installDir, extensionId, extensionDir: targetDir, readManifest });
+      } catch (error) {
+        // 如果目录已不存在，也视为卸载完成。
+        if (!(error instanceof InstallError) || !String(error.message).includes('未找到')) throw new RpcError({ code: RPC_CODES.INTERNAL_ERROR, message: `卸载扩展失败：${errorMessage(error)}` });
+      }
+      return { ok: true, extensionId };
+    };
+    const queued = this._installQueue.then(run, run);
+    this._installQueue = queued.catch(() => {});
+    return queued;
+  }
+
   /** @param {unknown[]} args */
   async executeCommand(command, args = []) {
     if (typeof command !== 'string' || command.length === 0) {
@@ -407,6 +544,12 @@ class ExtensionHost {
         const args = params && typeof params === 'object' && params.args !== undefined ? params.args : [];
         return this.executeCommand(command, args);
       }
+      case 'gallery/search':
+        return this._searchGallery(params);
+      case 'extension/install':
+        return this._installExtension(params);
+      case 'extension/uninstall':
+        return this._uninstallExtension(params);
       case 'host/shutdown': {
         const result = await this.shutdown();
         if (typeof this.onShutdown === 'function') {
@@ -468,6 +611,7 @@ function parseCli(argv) {
     extensionDirs: [],
     builtinDir: DEFAULT_BUILTIN_DIR,
     includeUserExtensions: true,
+    installDir: defaultInstallDir(),
     help: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -485,6 +629,7 @@ function parseCli(argv) {
       case '--workspace': options.workspaceRoot = value(); break;
       case '--extensions-dir': options.extensionDirs.push(value()); break;
       case '--builtin-dir': options.builtinDir = value(); break;
+      case '--install-dir': options.installDir = value(); break;
       case '--no-builtin': options.builtinDir = null; break;
       case '--no-user-extensions': options.includeUserExtensions = false; break;
       case '--help': case '-h': options.help = true; break;
@@ -497,7 +642,7 @@ function parseCli(argv) {
 function runCli(argv = process.argv.slice(2), io = process) {
   const options = parseCli(argv);
   if (options.help) {
-    io.stdout.write('用法：node extension-host.js [--workspace 路径] [--extensions-dir 路径]... [--builtin-dir 路径] [--no-builtin] [--no-user-extensions]\n');
+    io.stdout.write('用法：node extension-host.js [--workspace 路径] [--extensions-dir 路径]... [--install-dir 路径] [--builtin-dir 路径] [--no-builtin] [--no-user-extensions]\n');
     return null;
   }
   const log = (message) => io.stderr.write(`[wencode-extension-host] ${message}\n`);
@@ -510,6 +655,7 @@ function runCli(argv = process.argv.slice(2), io = process) {
   const host = new ExtensionHost({
     connection,
     roots,
+    installDir: options.installDir,
     workspaceRoot: options.workspaceRoot,
     onLog: log,
     onShutdown: () => {
@@ -527,6 +673,7 @@ module.exports = {
   HOST_VERSION,
   DEFAULT_BUILTIN_DIR,
   buildExtensionRoots,
+  readManifest,
   parseCli,
   runCli,
 };

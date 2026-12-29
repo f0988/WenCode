@@ -34,62 +34,27 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 | Codicon  | VS Code 官方图标（MIT） |
 
 
-## 实现现状与已知限制
-
-下表按静态代码快照如实列出各部分的完成度（✅ 可用外壳、◐ 部分实现、⬜ 占位 / 规划中）。
-
-| 能力 | 状态 | 说明 |
-| --- | --- | --- |
-| 编辑器外壳、标签页、布局、输入状态机 | ✅ | `crates/wencode-ide-core/src/app.rs` + `crates/wencode-ide/src/render.rs` |
-| 文本编辑、撤销重做、行编辑、选区 | ◐ | 基于 `cosmic-text` 编辑内核（`Editor` 缓冲与基于变更的撤销重做，最多 300 条变更 / 48 MB）；文档对外仍提供按行接口，高亮与渲染尚未直接复用内核布局 |
-| 语法高亮 | ◐ | `syntect` 逐行缓存，不是增量 / 语义高亮 |
-| 资源管理器文件树 | ◐ | 懒加载，`MAX_DIR_ENTRIES = 2000` 截断 |
-| 全文搜索 | ◐ | 同步遍历，有文件数 / 大小 / 匹配数上限；忽略规则见 `workspace.rs` |
-| 文件编码 | ◐ | 可读写 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE，保存时按原编码写入同目录临时文件并原子重命名；其它编码（如 GBK）以只读方式打开并提示，避免写回损坏原文件 |
-| 扩展侧栏 / 扩展激活 / 命令贡献 | ◐ | 侧栏读取真实宿主中的扩展，显示状态、错误、激活/重试按钮及 `contributes.commands`；命令同时在命令面板列出并可执行。只支持清单命令贡献，不是完整贡献点系统 |
-| 扩展宿主与 IDE 主程序的调用链 | ✅ | `crates/wencode-ide/src/app_ui.rs` 启动 Node 宿主并管理 stdio 线程，`crates/wencode-ide-core/src/host_link.rs` 负责 Content-Length JSON-RPC 会话；支持启动握手、扩展列表/激活/命令执行、通知、失败显示与刷新重试、切换工作区后重启 |
-| 终端 / 问题 / 输出 / 调试面板 | ⬜ | 标签页为占位提示，未接入真实 shell、LSP 或 DAP |
-| Webview 兼容层（`webview-*` / `WebviewApi`） | ◐ | 独立于扩展主通路的兼容层，仅覆盖 Webview 相关 API，尚未接入 IDE 的扩展侧栏或 Webview 面板 |
-| 扩展安全模型 | ◐ | Webview 侧有 CSP、`localResourceRoots`、归属校验；扩展主通路运行在普通 Node 进程中，无沙箱、权限声明与签名校验 |
-| 设置持久化、多窗口、远程开发、国际化 | ⬜ | 界面文案为硬编码中文；扩展的 Memento 也仅保存在宿主内存中 |
-| 构建与发布工程化 | ⬜ | 无 CI 流水线、安装器、签名与发布包；扩展宿主依赖仓库内的 Node.js 脚本和系统 Node.js |
-
-已知限制：
-
-- 核心状态机 `crates/wencode-ide-core/src/app.rs` 仍是单体模块（输入事件、资源管理器、搜索、面板混在一起）；
-  查找算法已拆到 `crates/wencode-ide-core/src/app_find.rs`，其余待继续按功能拆分。生产路径中只剩
-  `crates/wencode-ide-core/src/syntax.rs` 主题回退处一处 `expect`（`syntect` 默认主题集为空时才会触发）。
-- 扩展主通路目前只有最小 `vscode` API 子集：命令注册/执行、文本消息通知、工作区路径，以及
-  非标准的 `vscode.editor.insertText(text)`（写入当前可写编辑器）。不支持完整编辑器 API、
-  菜单/快捷键贡献，或从 `require('vscode')` 创建 Webview。扩展以普通 Node 进程权限运行。
-- IDE 通过系统 `node`（或 `WENCODE_NODE`）启动仓库中的 `extension-host/src/extension-host.js`；
-  可从工作目录、可执行文件祖先或源码路径查找脚本，也可用 `WENCODE_EXTENSION_HOST` 指定。
-  额外扩展目录由 `WENCODE_EXTENSIONS_DIRS` 指定；切换工作区会重启宿主，扩展内存状态不保留。
-- 搜索与目录读取是同步模型，会占用 UI 线程；大仓库下结果可能被上限截断。
-- `crates/webview-cef` 只是预留接入层，没有真实 CEF 集成。
-
 ## 扩展主通路
 
 ```text
 wencode-ide（egui）── 扩展侧栏 / 命令面板 / 活动编辑器
-  │ stdin/stdout：Content-Length 分帧 + JSON-RPC 2.0
-  ▼
+  ↕ stdin/stdout（Content-Length 分帧 + JSON-RPC 2.0）
+  ↓
 Node.js extension-host/src/extension-host.js
-  └─ 读取 package.json → 按需激活 → 命令处理器里的 require('vscode') 最小 API
+  ├─ 读取 package.json → 按需激活 → 命令/通知/编辑器插入（require('vscode') 最小 API）
+  └─ 扩展商店（Open VSX / 可选 Microsoft Marketplace）→ 搜索 / 下载 VSIX / 解压安装 / 卸载
 ```
 
-在仓库根目录运行 `cargo run -p wencode-ide -- .`，点击活动栏的扩展图标即可看到内置的
-「WenCode 示例工具」。激活后从侧栏或 `Ctrl+Shift+P` 命令面板执行「WenCode 示例: 插入当前时间」，
-文本会插入到当前编辑器光标处；若没有打开编辑器会收到提示。示例扩展位于
-[`extensions/wencode.sample-tools`](extensions/wencode.sample-tools/package.json)，可作为编写的起点。
+在仓库目录运行 `cargo run -p wencode-ide -- .`，打开活动栏的扩展图标即可：
+- 在顶部搜索框搜索 VS Code 生态扩展（默认 Open VSX），点击“安装”下载并安装到 `~/.wencode/extensions`（可用 `WENCODE_EXTENSIONS_INSTALL_DIR` 或 `--install-dir` 覆盖）。
+- 已安装扩展会显示在下方列表，可激活、执行命令贡献、卸载。
+- 内置“WenCode 示例工具”位于 [`extensions/wencode.sample-tools`](extensions/wencode.sample-tools/package.json)。
 
-宿主扫描仓库内置 `extensions/`、`--extensions-dir` / `WENCODE_EXTENSIONS_DIRS` 指定的目录、
-工作区的 `.wencode/extensions` 和用户目录的 `.wencode/extensions`。扩展清单通过
-`contributes.commands` 贡献命令，通过 `activationEvents` 声明启动事件。IDE 启动时拉起 Node
-宿主；停止、出错或切换工作区后按需重启，扩展侧栏右上角的刷新按钮可重新读取列表或重试。
-协议、清单样例、最小 API 与限制见 [`extension-host/README.md`](extension-host/README.md)。
-
-
+默认扫描仓库内置 `extensions/`、`--extensions-dir` / `WENCODE_EXTENSIONS_DIRS` 指定的目录、
+工作区 `.wencode/extensions` 和用户目录 `~/.wencode/extensions`（同时也是默认安装目录）。扩展清单通过
+`contributes.commands` 声明命令，通过 `activationEvents` 声明激活事件。IDE 启动时拉起 Node
+宿主；停止或切换工作区时会重启宿主。扩展侧栏右上角的刷新按钮会重新读取列表并可重试。
+协议、清单字段和最小 API 限制见 [`extension-host/README.md`](extension-host/README.md)。
 
 ## Webview 子系统
 

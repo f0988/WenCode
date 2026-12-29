@@ -567,6 +567,18 @@ pub enum Hit {
         /// 命令 ID。
         command: String,
     },
+    /// 扩展商店搜索框。
+    ExtensionMarketSearch,
+    /// 扩展商店搜索按钮。
+    ExtensionMarketSearchSubmit,
+    /// 扩展商店安装按钮。
+    ExtensionMarketInstall {
+        extension_id: String,
+    },
+    /// 已安装扩展卸载按钮。
+    ExtensionUninstall {
+        extension_id: String,
+    },
     /// 侧边栏空白区域。
     SidebarBody,
     /// 模态遮罩（点击关闭浮层）。
@@ -585,6 +597,7 @@ impl Hit {
             | Hit::SearchIncludeInput
             | Hit::SearchExcludeInput
             | Hit::ExplorerPromptInput
+            | Hit::ExtensionMarketSearch
             | Hit::FindInput
             | Hit::ReplaceInput => CursorKind::Text,
             Hit::SidebarResize => CursorKind::ResizeHorizontal,
@@ -622,6 +635,9 @@ impl Hit {
             | Hit::ExtensionRefresh
             | Hit::ExtensionActivate { .. }
             | Hit::ExtensionCommand { .. }
+            | Hit::ExtensionMarketSearchSubmit
+            | Hit::ExtensionMarketInstall { .. }
+            | Hit::ExtensionUninstall { .. }
             | Hit::Tab { .. }
             | Hit::TabClose { .. }
             | Hit::EditorMore
@@ -1218,6 +1234,8 @@ pub struct IdeApp {
     pub host: HostLink,
     /// Node 扩展宿主返回的扩展清单、激活状态与命令贡献。
     pub extensions: ExtensionsState,
+    /// 扩展侧栏滚动偏移。
+    pub extensions_scroll_y: f32,
     /// 集成终端状态。
     pub terminal: TerminalState,
     /// 终端右键上下文菜单（None 表示未打开）。
@@ -1280,6 +1298,7 @@ impl IdeApp {
             chord_k: false,
             host: HostLink::new(),
             extensions: ExtensionsState::new(),
+            extensions_scroll_y: 0.0,
             terminal: TerminalState::new(),
             terminal_menu: None,
             explorer_menu: None,
@@ -1410,6 +1429,49 @@ impl IdeApp {
         effects
     }
 
+    pub fn search_extension_marketplace(&mut self, effects: &mut Vec<Effect>) {
+        if self.extensions.status != ExtensionHostStatus::Running {
+            self.toast_error("扩展宿主尚未就绪，请先刷新扩展");
+            return;
+        }
+        let query = self.extensions.marketplace.query.trim().to_string();
+        if query.is_empty() {
+            self.extensions.marketplace.extensions.clear();
+            self.extensions.marketplace.searched = false;
+            self.extensions.marketplace.error = None;
+            return;
+        }
+        self.extensions.marketplace.searching = true;
+        self.extensions.marketplace.error = None;
+        let params = serde_json::json!({"query": query, "pageSize": 20}).to_string();
+        effects.push(Effect::HostSend(self.host.frame_request("gallery/search", &params)));
+        self.log(format!("[扩展商店] 正在搜索：{query}"));
+    }
+
+    pub fn install_marketplace_extension(&mut self, extension_id: &str, effects: &mut Vec<Effect>) {
+        if self.extensions.status != ExtensionHostStatus::Running {
+            self.toast_error("扩展宿主尚未就绪，请先刷新扩展");
+            return;
+        }
+        if !self.extensions.marketplace.installing.insert(extension_id.to_string()) {
+            return;
+        }
+        let params = serde_json::json!({"extensionId": extension_id}).to_string();
+        effects.push(Effect::HostSend(self.host.frame_request("extension/install", &params)));
+        self.log(format!("[扩展商店] 正在安装：{extension_id}"));
+    }
+
+    pub fn uninstall_extension(&mut self, extension_id: &str, effects: &mut Vec<Effect>) {
+        if self.extensions.status != ExtensionHostStatus::Running {
+            self.toast_error("扩展宿主尚未就绪，请先刷新扩展");
+            return;
+        }
+        let params = serde_json::json!({"extensionId": extension_id}).to_string();
+        effects.push(Effect::HostSend(self.host.frame_request("extension/uninstall", &params)));
+        self.log(format!("[扩展宿主] 正在卸载扩展：{extension_id}"));
+    }
+
+
     fn refresh_extensions_palette(&mut self) {
         if self
             .palette
@@ -1518,6 +1580,64 @@ impl IdeApp {
                                 self.log(format!("[扩展宿主] 命令执行完成（请求 {id}）"));
                             }
                         }
+                        Some("gallery/search") => {
+                            match self.extensions.apply_marketplace_search(result.as_deref(), error.as_deref()) {
+                                Ok(()) => {
+                                    let count = self.extensions.marketplace.extensions.len();
+                                    self.log(format!("[扩展商店] 搜索完成，共 {count} 条结果"));
+                                }
+                                Err(err) => {
+                                    self.log(format!("[扩展商店] {err}"));
+                                    self.toast_error(err);
+                                }
+                            }
+                        }
+                        Some("extension/install") => {
+                            let extension_id = result
+                                .as_deref()
+                                .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                                .and_then(|v| v.get("extension").and_then(|e| e.get("id")).and_then(|id| id.as_str()).map(str::to_string));
+                            if let Some(id) = extension_id.as_deref() {
+                                self.extensions.marketplace.installing.remove(id);
+                            }
+                            match self.extensions.apply_install_response(result.as_deref(), error.as_deref()) {
+                                Ok(info) => {
+                                    self.extensions.marketplace.installing.remove(&info.id);
+                                    self.toast_info(format!("已安装扩展：{}", info.display_name()));
+                                    self.log(format!("[扩展商店] 已安装 {}", info.id));
+                                    self.refresh_extensions_palette();
+                                }
+                                Err(err) => {
+                                    if let Some(id) = extension_id { self.extensions.marketplace.installing.remove(&id); }
+                                    self.toast_error(err.clone());
+                                    self.log(format!("[扩展商店] {err}"));
+                                }
+                            }
+                        }
+                        Some("extension/uninstall") => {
+                            let extension_id = result
+                                .as_deref()
+                                .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                                .and_then(|v| v.get("extensionId").and_then(|id| id.as_str()).map(str::to_string))
+                                .unwrap_or_default();
+                            if extension_id.is_empty() {
+                                if let Some(err) = error {
+                                    self.toast_error(format!("卸载扩展失败：{err}"));
+                                }
+                            } else {
+                                match self.extensions.apply_uninstall_response(&extension_id, result.as_deref(), error.as_deref()) {
+                                    Ok(()) => {
+                                        self.toast_info(format!("已卸载扩展：{extension_id}"));
+                                        self.log(format!("[扩展宿主] 已卸载 {extension_id}"));
+                                        self.refresh_extensions_palette();
+                                    }
+                                    Err(err) => {
+                                        self.toast_error(err.clone());
+                                        self.log(format!("[扩展宿主] {err}"));
+                                    }
+                                }
+                            }
+                        }
                         Some(other) => {
                             if let Some(err) = error {
                                 self.log(format!("[扩展宿主] {other} 失败：{err}"));
@@ -1624,6 +1744,8 @@ impl IdeApp {
         self.explorer.scroll_y = self.explorer.scroll_y.clamp(0.0, max_explorer);
         let max_search = self.max_search_scroll();
         self.search.scroll_y = self.search.scroll_y.clamp(0.0, max_search);
+        let max_ext = self.max_extensions_scroll();
+        self.extensions_scroll_y = self.extensions_scroll_y.clamp(0.0, max_ext);
     }
 
     // ------------------------------------------------------------ 日志与通知
@@ -2153,6 +2275,23 @@ impl IdeApp {
         (total - visible).max(0.0)
     }
 
+    fn max_extensions_scroll(&self) -> f32 {
+        let Some(sidebar) = self.layout.sidebar else { return 0.0; };
+        if self.sidebar_view != SidebarView::Extensions { return 0.0; }
+        let mcount = self.extensions.marketplace.extensions.len();
+        let market_bottom = if mcount == 0 {
+            sidebar.y + SIDEBAR_HEADER_HEIGHT + 46.0
+        } else {
+            extension_marketplace_cards(sidebar, mcount, 0.0).last().map(|c| c.rect.bottom()).unwrap_or(sidebar.y + SIDEBAR_HEADER_HEIGHT + 46.0)
+        };
+        let top = extension_installed_section_top(sidebar, mcount, 0.0);
+        let cards = extension_sidebar_cards_at(sidebar, &self.extensions.extensions, top);
+        let installed_bottom = cards.last().map(|c| c.rect.bottom()).unwrap_or(top);
+        let content_bottom = market_bottom.max(installed_bottom);
+        let visible_bottom = sidebar.bottom() - 8.0;
+        (content_bottom - visible_bottom).max(0.0)
+    }
+
     // ------------------------------------------------------------ 状态栏 / 通知 / 欢迎页
 
     /// 状态栏左右两侧条目的矩形（从左到右）。
@@ -2513,21 +2652,37 @@ impl IdeApp {
                         return Hit::SidebarBody;
                     }
                     SidebarView::Extensions => {
-                        for card in extension_sidebar_cards(sidebar, &self.extensions.extensions) {
+                        if extension_market_search_rect(sidebar).contains(x, y) {
+                            return Hit::ExtensionMarketSearch;
+                        }
+                        if extension_market_search_button_rect(sidebar).contains(x, y) {
+                            return Hit::ExtensionMarketSearchSubmit;
+                        }
+                        let mcount = self.extensions.marketplace.extensions.len();
+                        for card in extension_marketplace_cards(sidebar, mcount, self.extensions_scroll_y) {
+                            if card.install.contains(x, y) {
+                                if let Some(item) = self.extensions.marketplace.extensions.get(card.index) {
+                                    return Hit::ExtensionMarketInstall { extension_id: item.id.clone() };
+                                }
+                            }
+                        }
+                        let top = extension_installed_section_top(sidebar, mcount, self.extensions_scroll_y);
+                        for card in extension_sidebar_cards_at(sidebar, &self.extensions.extensions, top) {
                             let Some(info) = self.extensions.extensions.get(card.extension) else {
                                 continue;
                             };
                             if let Some(rect) = card.activate {
                                 if rect.contains(x, y) {
-                                    return Hit::ExtensionActivate {
-                                        extension_id: info.id.clone(),
-                                    };
+                                    return Hit::ExtensionActivate { extension_id: info.id.clone() };
+                                }
+                            }
+                            if let Some(rect) = card.uninstall {
+                                if rect.contains(x, y) {
+                                    return Hit::ExtensionUninstall { extension_id: info.id.clone() };
                                 }
                             }
                             for (index, rect) in card.commands.iter().enumerate() {
-                                if !rect.contains(x, y) {
-                                    continue;
-                                }
+                                if !rect.contains(x, y) { continue; }
                                 if let Some(command) = info.commands.get(index) {
                                     return Hit::ExtensionCommand {
                                         extension_id: info.id.clone(),
@@ -3355,6 +3510,10 @@ impl IdeApp {
                         let max = self.max_search_scroll();
                         self.search.scroll_y = (self.search.scroll_y - delta_y).clamp(0.0, max);
                     }
+                    SidebarView::Extensions => {
+                        let max = self.max_extensions_scroll();
+                        self.extensions_scroll_y = (self.extensions_scroll_y - delta_y).clamp(0.0, max);
+                    }
                     _ => {}
                 }
                 return;
@@ -3660,16 +3819,19 @@ impl IdeApp {
                 self.search.focused = true;
                 self.search.focus_field = SearchField::Query;
                 self.find.focus = FindFocus::None;
+                self.extensions.marketplace.focused = false;
             }
             Hit::SearchIncludeInput => {
                 self.search.focused = true;
                 self.search.focus_field = SearchField::Include;
                 self.find.focus = FindFocus::None;
+                self.extensions.marketplace.focused = false;
             }
             Hit::SearchExcludeInput => {
                 self.search.focused = true;
                 self.search.focus_field = SearchField::Exclude;
                 self.find.focus = FindFocus::None;
+                self.extensions.marketplace.focused = false;
             }
             Hit::SearchFileRow(i) => {
                 if let Some(group) = self.search.groups.get_mut(i) {
@@ -3713,11 +3875,13 @@ impl IdeApp {
             Hit::FindInput => {
                 self.find.focus = FindFocus::Query;
                 self.search.focused = false;
+                self.extensions.marketplace.focused = false;
                 self.reset_blink();
             }
             Hit::ReplaceInput => {
                 self.find.focus = FindFocus::Replace;
                 self.search.focused = false;
+                self.extensions.marketplace.focused = false;
                 self.reset_blink();
             }
             Hit::FindClose => self.close_find(),
@@ -3743,6 +3907,21 @@ impl IdeApp {
             Hit::FindReplaceAll => self.find_replace_all(),
             Hit::FindPanel => {}
             Hit::ExtensionRefresh => self.refresh_extensions(&mut effects),
+            Hit::ExtensionMarketSearch => {
+                self.extensions.marketplace.focused = true;
+                self.search.focused = false;
+                self.find.focus = FindFocus::None;
+            }
+            Hit::ExtensionMarketSearchSubmit => {
+                self.extensions.marketplace.focused = false;
+                self.search_extension_marketplace(&mut effects);
+            }
+            Hit::ExtensionMarketInstall { extension_id } => {
+                self.install_marketplace_extension(&extension_id, &mut effects);
+            }
+            Hit::ExtensionUninstall { extension_id } => {
+                self.uninstall_extension(&extension_id, &mut effects);
+            }
             Hit::ExtensionActivate { extension_id } => {
                 self.activate_extension(&extension_id, &mut effects);
             }
@@ -3770,6 +3949,7 @@ impl IdeApp {
             }
             Hit::Editor => {
                 self.search.focused = false;
+                self.extensions.marketplace.focused = false;
                 self.find.focus = FindFocus::None;
                 if let Some(idx) = self.active_tab {
                     let geo = self.editor_geometry();
@@ -4097,8 +4277,24 @@ impl IdeApp {
                 self.close_find();
             } else if self.search.focused {
                 self.search.focused = false;
+            } else if self.extensions.marketplace.focused {
+                self.extensions.marketplace.focused = false;
             } else if let Some(idx) = self.active_tab {
                 self.tabs[idx].doc.selection = None;
+            }
+            return effects;
+        }
+        // 扩展商店搜索输入框
+        if self.extensions.marketplace.focused && self.sidebar_visible && self.sidebar_view == SidebarView::Extensions {
+            match key {
+                Key::Backspace => {
+                    self.extensions.marketplace.query.pop();
+                }
+                Key::Enter => {
+                    self.extensions.marketplace.focused = false;
+                    self.search_extension_marketplace(&mut effects);
+                }
+                _ => {}
             }
             return effects;
         }
@@ -4301,6 +4497,10 @@ impl IdeApp {
             self.reset_blink();
             return effects;
         }
+        if self.extensions.marketplace.focused && self.sidebar_visible && self.sidebar_view == SidebarView::Extensions {
+            self.extensions.marketplace.query.push_str(&clean);
+            return effects;
+        }
         if self.search.focused && self.sidebar_visible && self.sidebar_view == SidebarView::Search {
             self.search.active_field_mut().push_str(&clean);
             self.run_search();
@@ -4329,6 +4529,11 @@ impl IdeApp {
             || self.explorer_delete.is_some()
             || self.explorer_menu.is_some()
         {
+            return;
+        }
+        if self.extensions.marketplace.focused && self.sidebar_visible && self.sidebar_view == SidebarView::Extensions {
+            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+            self.extensions.marketplace.query.push_str(&clean);
             return;
         }
         if self.palette.is_some() {
@@ -6558,7 +6763,8 @@ mod tests {
 
         // 侧栏卡片里的命令按钮命中同一个宿主执行请求。
         let sidebar = app.layout.sidebar.unwrap();
-        let cards = extension_sidebar_cards(sidebar, &app.extensions.extensions);
+        let top = extension_installed_section_top(sidebar, app.extensions.marketplace.extensions.len(), app.extensions_scroll_y);
+        let cards = extension_sidebar_cards_at(sidebar, &app.extensions.extensions, top);
         assert_eq!(cards.len(), 1);
         let command_rect = cards[0].commands[0];
         let center = (command_rect.x + command_rect.w * 0.5, command_rect.y + command_rect.h * 0.5);
@@ -6579,7 +6785,8 @@ mod tests {
     fn 扩展主通路_激活按钮状态通知与编辑器插入() {
         let mut app = loaded_extensions_app();
         let sidebar = app.layout.sidebar.unwrap();
-        let cards = extension_sidebar_cards(sidebar, &app.extensions.extensions);
+        let top = extension_installed_section_top(sidebar, app.extensions.marketplace.extensions.len(), app.extensions_scroll_y);
+        let cards = extension_sidebar_cards_at(sidebar, &app.extensions.extensions, top);
         let rect = cards[0].activate.expect("未激活扩展应当有激活按钮");
         let x = rect.x + rect.w * 0.5;
         let y = rect.y + rect.h * 0.5;

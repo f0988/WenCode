@@ -540,6 +540,8 @@ pub struct ExtensionCardLayout {
     pub rect: Rect,
     /// “激活”按钮；仅在扩展未激活或激活失败时存在。
     pub activate: Option<Rect>,
+    /// “卸载”按钮（安装目录内的扩展可卸载；后端会做最终校验）。
+    pub uninstall: Option<Rect>,
     /// 与扩展命令贡献一一对应的按钮矩形。
     pub commands: Vec<Rect>,
 }
@@ -554,6 +556,60 @@ pub fn extension_refresh_rect(sidebar: Rect) -> Rect {
     )
 }
 
+/// 扩展商店搜索框。
+pub fn extension_market_search_rect(sidebar: Rect) -> Rect {
+    Rect::new(
+        sidebar.x + EXTENSION_CARD_MARGIN,
+        sidebar.y + SIDEBAR_HEADER_HEIGHT + 8.0,
+        (sidebar.w - EXTENSION_CARD_MARGIN * 2.0 - 34.0).max(0.0),
+        28.0,
+    )
+}
+
+/// 扩展商店搜索按钮。
+pub fn extension_market_search_button_rect(sidebar: Rect) -> Rect {
+    let input = extension_market_search_rect(sidebar);
+    Rect::new(input.right() + 6.0, input.y, 28.0, 28.0)
+}
+
+/// 商店结果卡片布局。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarketplaceCardLayout {
+    pub index: usize,
+    pub rect: Rect,
+    pub install: Rect,
+}
+
+pub const EXTENSION_MARKET_CARD_HEIGHT: f32 = 74.0;
+
+pub fn extension_marketplace_cards(sidebar: Rect, count: usize, scroll_y: f32) -> Vec<MarketplaceCardLayout> {
+    let x = sidebar.x + EXTENSION_CARD_MARGIN;
+    let w = (sidebar.w - EXTENSION_CARD_MARGIN * 2.0).max(0.0);
+    let mut y = sidebar.y + SIDEBAR_HEADER_HEIGHT + 46.0 - scroll_y;
+    let mut cards = Vec::with_capacity(count);
+    for index in 0..count {
+        let rect = Rect::new(x, y, w, EXTENSION_MARKET_CARD_HEIGHT);
+        let install = Rect::new(rect.right() - EXTENSION_CARD_PADDING - 72.0, rect.y + 10.0, 72.0, 24.0);
+        cards.push(MarketplaceCardLayout { index, rect, install });
+        y = rect.bottom() + EXTENSION_CARD_GAP;
+    }
+    cards
+}
+
+pub fn extension_installed_section_top(sidebar: Rect, marketplace_count: usize, scroll_y: f32) -> f32 {
+    let market_bottom = if marketplace_count == 0 {
+        sidebar.y + SIDEBAR_HEADER_HEIGHT + 46.0
+    } else {
+        let last = extension_marketplace_cards(sidebar, marketplace_count, scroll_y)
+            .last()
+            .map(|c| c.rect.bottom())
+            .unwrap_or(sidebar.y + SIDEBAR_HEADER_HEIGHT + 46.0);
+        last + 10.0
+    };
+    // 预留“已安装扩展”标题行空间
+    market_bottom + 20.0
+}
+
 /// 按扩展清单计算侧栏卡片和命令按钮的几何；渲染与命中测试共用这一结果。
 ///
 /// 文本只显示单行并在卡片内裁剪，因此每张卡片的高度完全由描述、错误和命令数量决定。
@@ -561,10 +617,18 @@ pub fn extension_sidebar_cards(
     sidebar: Rect,
     extensions: &[ExtensionInfo],
 ) -> Vec<ExtensionCardLayout> {
+    extension_sidebar_cards_at(sidebar, extensions, sidebar.y + SIDEBAR_HEADER_HEIGHT + 8.0)
+}
+
+pub fn extension_sidebar_cards_at(
+    sidebar: Rect,
+    extensions: &[ExtensionInfo],
+    top_y: f32,
+) -> Vec<ExtensionCardLayout> {
     let x = sidebar.x + EXTENSION_CARD_MARGIN;
     let w = (sidebar.w - EXTENSION_CARD_MARGIN * 2.0).max(0.0);
     let inner_w = (w - EXTENSION_CARD_PADDING * 2.0).max(0.0);
-    let mut y = sidebar.y + SIDEBAR_HEADER_HEIGHT + 8.0;
+    let mut y = top_y;
     let mut cards = Vec::with_capacity(extensions.len());
 
     for (index, info) in extensions.iter().enumerate() {
@@ -611,10 +675,20 @@ pub fn extension_sidebar_cards(
         } else {
             None
         };
+        let uninstall_x = activate
+            .map(|r| r.x - 6.0 - EXTENSION_ACTIVATE_WIDTH)
+            .unwrap_or(rect.right() - EXTENSION_CARD_PADDING - EXTENSION_ACTIVATE_WIDTH);
+        let uninstall = Some(Rect::new(
+            uninstall_x,
+            header_top + 4.0,
+            EXTENSION_ACTIVATE_WIDTH,
+            EXTENSION_ACTIVATE_HEIGHT,
+        ));
         cards.push(ExtensionCardLayout {
             extension: index,
             rect,
             activate,
+            uninstall,
             commands: command_rects,
         });
         y = rect.bottom() + EXTENSION_CARD_GAP;

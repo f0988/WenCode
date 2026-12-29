@@ -54,7 +54,10 @@ const { Webview } = require('./webview');
 const { WebviewPanel, parseShowOptions, serializeIconPath } = require('./panel');
 const { WebviewView, createCancellationToken } = require('./view');
 const { WebviewApi, generateWebviewId, validateWebviewId } = require('./api');
-const { ExtensionHost, buildExtensionRoots, parseCli, runCli, PROTOCOL_VERSION } = require('./extension-host');
+const { ExtensionHost, buildExtensionRoots, parseCli, runCli, PROTOCOL_VERSION, readManifest } = require('./extension-host');
+const { GalleryClient, GalleryError } = require('./gallery');
+const { installVsix, uninstallExtension, InstallError, defaultInstallDir } = require('./installer');
+const { extractZip, ZipError } = require('./zip');
 
 module.exports = {
   // 传输层
@@ -76,6 +79,15 @@ module.exports = {
   parseCli,
   runCli,
   PROTOCOL_VERSION,
+  readManifest,
+  GalleryClient,
+  GalleryError,
+  installVsix,
+  uninstallExtension,
+  InstallError,
+  defaultInstallDir,
+  extractZip,
+  ZipError,
   Webview,
   WebviewPanel,
   WebviewView,

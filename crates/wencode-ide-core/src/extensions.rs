@@ -93,7 +93,7 @@ impl ExtensionInfo {
         }
     }
 
-    fn from_descriptor(value: &Value) -> Option<Self> {
+    pub(crate) fn from_descriptor(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         let id = object.get("id")?.as_str()?.trim();
         if id.is_empty() {
@@ -179,6 +179,43 @@ pub fn parse_extension_list(text: &str) -> Result<Vec<ExtensionInfo>, String> {
     Ok(items.iter().filter_map(ExtensionInfo::from_descriptor).collect())
 }
 
+/// 扩展商店中的一条结果（来自 Node 宿主的 gallery/search）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MarketplaceExtension {
+    pub id: String,
+    pub publisher: String,
+    pub name: String,
+    pub version: String,
+    pub display_name: String,
+    pub description: String,
+    pub download_count: u64,
+    pub average_rating: f64,
+    pub download_url: Option<String>,
+    pub gallery: String,
+}
+
+impl MarketplaceExtension {
+    pub fn display_name(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.id
+        } else {
+            &self.display_name
+        }
+    }
+}
+
+/// 扩展商店搜索状态。
+#[derive(Clone, Debug, Default)]
+pub struct MarketplaceState {
+    pub query: String,
+    pub focused: bool,
+    pub searching: bool,
+    pub searched: bool,
+    pub error: Option<String>,
+    pub extensions: Vec<MarketplaceExtension>,
+    pub installing: std::collections::HashSet<String>,
+}
+
 /// 扩展宿主在 IDE 里的完整状态。初始为 Stopped，收到列表后 loaded=true。
 #[derive(Clone, Debug, Default)]
 pub struct ExtensionsState {
@@ -187,6 +224,8 @@ pub struct ExtensionsState {
     pub extensions: Vec<ExtensionInfo>,
     /// 最后一次宿主级错误（无法启动、协议失败、列表失败）。
     pub error: Option<String>,
+    /// 扩展商店（VS Code 生态）搜索/安装状态。
+    pub marketplace: MarketplaceState,
 }
 
 impl ExtensionsState {
@@ -200,6 +239,8 @@ impl ExtensionsState {
         self.loaded = false;
         self.extensions.clear();
         self.error = None;
+        self.marketplace.searching = false;
+        self.marketplace.installing.clear();
     }
 
     /// 宿主启动失败或意外退出。旧清单已经不能代表可执行的能力。
@@ -208,6 +249,8 @@ impl ExtensionsState {
         self.loaded = false;
         self.extensions.clear();
         self.error = Some(message.into());
+        self.marketplace.searching = false;
+        self.marketplace.installing.clear();
     }
 
     /// 应用 `extensions/list` 响应；失败信息来自 JSON-RPC error。
@@ -272,6 +315,93 @@ impl ExtensionsState {
             .iter()
             .flat_map(|ext| ext.commands.iter().map(move |item| (ext, item)))
     }
+
+    pub fn upsert_extension(&mut self, info: ExtensionInfo) {
+        if let Some(existing) = self.extensions.iter_mut().find(|item| item.id == info.id) {
+            *existing = info;
+        } else {
+            self.extensions.push(info);
+        }
+    }
+
+    pub fn remove_extension(&mut self, extension_id: &str) -> bool {
+        let before = self.extensions.len();
+        self.extensions.retain(|item| item.id != extension_id);
+        before != self.extensions.len()
+    }
+
+    pub fn apply_install_response(&mut self, result: Option<&str>, error: Option<&str>) -> Result<ExtensionInfo, String> {
+        if let Some(message) = error {
+            return Err(format!("安装扩展失败：{message}"));
+        }
+        let text = result.ok_or_else(|| "安装扩展响应没有 result".to_string())?;
+        let value: Value = serde_json::from_str(text).map_err(|e| format!("无法解析安装响应：{e}"))?;
+        let descriptor = value.get("extension").ok_or_else(|| "安装响应缺少 extension".to_string())?;
+        let info = ExtensionInfo::from_descriptor(descriptor).ok_or_else(|| "安装响应中的 extension 无效".to_string())?;
+        self.upsert_extension(info.clone());
+        self.loaded = true;
+        self.error = None;
+        Ok(info)
+    }
+
+    pub fn apply_uninstall_response(&mut self, extension_id: &str, result: Option<&str>, error: Option<&str>) -> Result<(), String> {
+        if let Some(message) = error {
+            return Err(format!("卸载扩展失败：{message}"));
+        }
+        let _ = result;
+        self.remove_extension(extension_id);
+        Ok(())
+    }
+
+    pub fn apply_marketplace_search(&mut self, result: Option<&str>, error: Option<&str>) -> Result<(), String> {
+        self.marketplace.searching = false;
+        self.marketplace.searched = true;
+        if let Some(message) = error {
+            let message = format!("搜索扩展商店失败：{message}");
+            self.marketplace.error = Some(message.clone());
+            self.marketplace.extensions.clear();
+            return Err(message);
+        }
+        let text = result.ok_or_else(|| "扩展商店响应没有 result".to_string())?;
+        let list = parse_marketplace_search(text).map_err(|e| {
+            self.marketplace.error = Some(e.clone());
+            e
+        })?;
+        self.marketplace.extensions = list;
+        self.marketplace.error = None;
+        Ok(())
+    }
+}
+
+pub fn parse_marketplace_search(text: &str) -> Result<Vec<MarketplaceExtension>, String> {
+    let value: Value = serde_json::from_str(text).map_err(|e| format!("无法解析扩展商店结果：{e}"))?;
+    let items = value
+        .get("extensions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "扩展商店响应缺少 extensions 数组".to_string())?;
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let id = obj.get("id")?.as_str()?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let text = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+            Some(MarketplaceExtension {
+                id,
+                publisher: text("publisher"),
+                name: text("name"),
+                version: text("version"),
+                display_name: text("displayName"),
+                description: text("description"),
+                download_count: obj.get("downloadCount").and_then(Value::as_u64).unwrap_or(0),
+                average_rating: obj.get("averageRating").and_then(Value::as_f64).unwrap_or(0.0),
+                download_url: obj.get("downloadUrl").and_then(Value::as_str).map(str::to_string),
+                gallery: text("gallery"),
+            })
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -326,6 +456,23 @@ mod tests {
         state.begin_start();
         assert_eq!(state.status, ExtensionHostStatus::Starting);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn marketplace_search_parse_and_install_upsert() {
+        let mut state = ExtensionsState::new();
+        let search = r#"{"extensions":[{"id":"acme.hello","publisher":"acme","name":"hello","version":"1.0.0","displayName":"Hello","description":"demo","downloadCount":42,"averageRating":4.5,"downloadUrl":"https://example.test/a.vsix","gallery":"openvsx"}]}"#;
+        state.apply_marketplace_search(Some(search), None).unwrap();
+        assert_eq!(state.marketplace.extensions.len(), 1);
+        assert_eq!(state.marketplace.extensions[0].id, "acme.hello");
+        assert_eq!(state.marketplace.extensions[0].download_count, 42);
+
+        let installed = r#"{"extension":{"id":"acme.hello","name":"hello","publisher":"acme","version":"1.0.0","displayName":"Hello","description":"demo","status":"inactive","activationEvents":[],"commands":[]}}"#;
+        let info = state.apply_install_response(Some(installed), None).unwrap();
+        assert_eq!(info.id, "acme.hello");
+        assert_eq!(state.extensions.len(), 1);
+        state.apply_uninstall_response("acme.hello", Some(r#"{"ok":true}"#), None).unwrap();
+        assert!(state.extensions.is_empty());
     }
 
     #[test]

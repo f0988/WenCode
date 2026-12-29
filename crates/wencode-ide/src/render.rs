@@ -1257,79 +1257,109 @@ fn draw_run_debug(painter: &Painter, _app: &IdeApp, sidebar: Rect) {
 
 fn draw_extensions(painter: &Painter, app: &IdeApp, sidebar: Rect) {
     let state = &app.extensions;
-    // 扩展宿主 / 清单尚未就绪时给出可操作的状态，而不是假造内置扩展卡片。
+    let clip = painter.with_clip_rect(er(sidebar));
+
+    // 商店搜索框
+    let search_rect = extension_market_search_rect(sidebar);
+    draw_search_field(
+        &clip,
+        app,
+        search_rect,
+        &Hit::ExtensionMarketSearch,
+        &state.marketplace.query,
+        "在扩展商店中搜索（Open VSX）",
+        state.marketplace.focused,
+    );
+    let submit = extension_market_search_button_rect(sidebar);
+    let submit_hit = Hit::ExtensionMarketSearchSubmit;
+    let t = hover_t(&clip, app, &submit_hit);
+    fill_r(&clip, submit, 4, mix_color(BUTTON_SECONDARY_BG, BUTTON_SECONDARY_HOVER, t));
+    stroke_r(&clip, submit, 4, mix_color(SIDEBAR_BORDER, ACCENT, t), 1.0);
+    icons::draw(&clip, IconKind::Search, icon_rect(submit, 14.0), col(mix_color(SIDEBAR_FG, BUTTON_FG, t)), col(mix_color(BUTTON_SECONDARY_BG, BUTTON_SECONDARY_HOVER, t)));
+
+    let mcount = state.marketplace.extensions.len();
+    // 商店状态/结果
+    let info_y = search_rect.bottom() + 8.0;
+    if state.marketplace.searching {
+        clip.text(pos(sidebar.x + 16.0, info_y), Align2::LEFT_TOP, "正在搜索扩展商店…", font_ui(12.0), col(TEXT_MUTED));
+    } else if let Some(err) = state.marketplace.error.as_deref() {
+        let msg = if err.chars().count() > 90 { format!("{}…", err.chars().take(90).collect::<String>()) } else { err.to_string() };
+        clip.text(pos(sidebar.x + 16.0, info_y), Align2::LEFT_TOP, msg, font_ui(11.0), col(TOAST_ERROR));
+    } else if state.marketplace.searched && mcount == 0 {
+        clip.text(pos(sidebar.x + 16.0, info_y), Align2::LEFT_TOP, "没有找到匹配的扩展。", font_ui(12.0), col(TEXT_MUTED));
+    }
+
+    for card in extension_marketplace_cards(sidebar, mcount, app.extensions_scroll_y) {
+        let Some(item) = state.marketplace.extensions.get(card.index) else { continue; };
+        if card.rect.bottom() < sidebar.y + SIDEBAR_HEADER_HEIGHT || card.rect.y > sidebar.bottom() { continue; }
+        let bg = mix_color(SIDEBAR_BG, ICON_TILE_BG, 0.34);
+        fill_r(&clip, card.rect, 6, bg);
+        stroke_r(&clip, card.rect, 6, SIDEBAR_BORDER, 1.0);
+        let title = item.display_name();
+        let title_clip = clip.with_clip_rect(er(Rect::new(card.rect.x + 10.0, card.rect.y + 8.0, (card.rect.w - 100.0).max(0.0), 18.0)));
+        title_clip.text(pos(card.rect.x + 10.0, card.rect.y + 9.0), Align2::LEFT_TOP, title, font_bold(12.0), col(SIDEBAR_FG));
+        let meta = format!("{}  v{}", item.publisher, item.version);
+        let meta_clip = clip.with_clip_rect(er(Rect::new(card.rect.x + 10.0, card.rect.y + 28.0, (card.rect.w - 100.0).max(0.0), 16.0)));
+        meta_clip.text(pos(card.rect.x + 10.0, card.rect.y + 28.0), Align2::LEFT_TOP, meta, font_ui(11.0), col(TEXT_MUTED));
+        let desc = item.description.trim();
+        if !desc.is_empty() {
+            let desc_clip = clip.with_clip_rect(er(Rect::new(card.rect.x + 10.0, card.rect.y + 46.0, (card.rect.w - 20.0).max(0.0), 18.0)));
+            desc_clip.text(pos(card.rect.x + 10.0, card.rect.y + 46.0), Align2::LEFT_TOP, desc, font_ui(11.0), col(SIDEBAR_FG));
+        }
+        let installed = state.extensions.iter().any(|e| e.id.eq_ignore_ascii_case(&item.id));
+        let installing = state.marketplace.installing.contains(&item.id);
+        let (label, enabled) = if installing { ("安装中…", false) } else if installed { ("已安装", false) } else { ("安装", true) };
+        let hit = Hit::ExtensionMarketInstall { extension_id: item.id.clone() };
+        let t = if enabled { hover_t(&clip, app, &hit) } else { 0.0 };
+        let bg = if !enabled { mix_color(BUTTON_SECONDARY_BG, SIDEBAR_BG, 0.35) } else { mix_color(BUTTON_SECONDARY_BG, BUTTON_SECONDARY_HOVER, t) };
+        fill_r(&clip, card.install, 4, bg);
+        stroke_r(&clip, card.install, 4, mix_color(SIDEBAR_BORDER, ACCENT, t), 1.0);
+        clip.with_clip_rect(er(card.install)).text(pos(card.install.x + card.install.w / 2.0, card.install.y + card.install.h / 2.0), Align2::CENTER_CENTER, label, font_bold(11.0), col(if enabled { BUTTON_FG } else { TEXT_MUTED }));
+    }
+
+    // 已安装扩展分区
+    let installed_top = extension_installed_section_top(sidebar, mcount, app.extensions_scroll_y);
+    let label_y = installed_top - 18.0;
+    if label_y > sidebar.y + SIDEBAR_HEADER_HEIGHT {
+        clip.text(pos(sidebar.x + 12.0, label_y.max(sidebar.y + SIDEBAR_HEADER_HEIGHT + 44.0)), Align2::LEFT_TOP, "已安装扩展", font_bold(11.0), col(TEXT_MUTED));
+    }
+
+    // 宿主状态提示（在已安装列表区域内）
     if let Some(error) = state.error.as_deref() {
-        let title = if state.status == ExtensionHostStatus::Failed {
-            "扩展宿主不可用"
-        } else {
-            "扩展列表加载失败"
-        };
-        draw_extensions_notice(
-            painter,
-            sidebar,
-            title,
-            &format!("{error}\n\n点击右上角的刷新按钮重试。"),
-            TOAST_ERROR,
-            SIDEBAR_FG,
-        );
+        let title = if state.status == ExtensionHostStatus::Failed { "扩展宿主不可用" } else { "扩展列表加载失败" };
+        draw_extensions_notice_at(&clip, sidebar, installed_top.max(sidebar.y + SIDEBAR_HEADER_HEIGHT + 60.0), title, &format!("{error}\n\n点击右上角刷新重试。"), TOAST_ERROR, SIDEBAR_FG);
         return;
     }
     match state.status {
-        ExtensionHostStatus::Stopped => draw_extensions_notice(
-            painter,
-            sidebar,
-            "扩展宿主尚未启动",
-            "点击右上角的刷新按钮启动扩展宿主。",
-            EDITOR_FG,
-            TEXT_MUTED,
-        ),
-        ExtensionHostStatus::Starting => draw_extensions_notice(
-            painter,
-            sidebar,
-            "正在启动扩展宿主…",
-            "正在通过 Node 加载工作区、内置和用户扩展。",
-            EDITOR_FG,
-            TEXT_MUTED,
-        ),
-        ExtensionHostStatus::Failed => draw_extensions_notice(
-            painter,
-            sidebar,
-            "扩展宿主不可用",
-            "扩展宿主意外停止。点击右上角的刷新按钮重试。",
-            TOAST_ERROR,
-            SIDEBAR_FG,
-        ),
-        ExtensionHostStatus::Running if !state.loaded => draw_extensions_notice(
-            painter,
-            sidebar,
-            "正在读取扩展…",
-            "等待扩展宿主返回扩展清单和命令贡献。",
-            EDITOR_FG,
-            TEXT_MUTED,
-        ),
-        ExtensionHostStatus::Running if state.extensions.is_empty() => draw_extensions_notice(
-            painter,
-            sidebar,
-            "未发现扩展",
-            "把扩展放到工作区的 .wencode/extensions 或用户目录 ~/.wencode/extensions 后，点击右上角刷新。",
-            EDITOR_FG,
-            TEXT_MUTED,
-        ),
+        ExtensionHostStatus::Stopped => {
+            draw_extensions_notice_at(&clip, sidebar, installed_top.max(sidebar.y + SIDEBAR_HEADER_HEIGHT + 60.0), "扩展宿主尚未启动", "点击右上角刷新按钮启动扩展宿主。", EDITOR_FG, TEXT_MUTED);
+        }
+        ExtensionHostStatus::Starting => {
+            draw_extensions_notice_at(&clip, sidebar, installed_top.max(sidebar.y + SIDEBAR_HEADER_HEIGHT + 60.0), "正在启动扩展宿主…", "正在加载工作区、内置和用户扩展。", EDITOR_FG, TEXT_MUTED);
+        }
+        ExtensionHostStatus::Failed => {
+            draw_extensions_notice_at(&clip, sidebar, installed_top.max(sidebar.y + SIDEBAR_HEADER_HEIGHT + 60.0), "扩展宿主不可用", "扩展宿主意外停止。点击右上角刷新重试。", TOAST_ERROR, SIDEBAR_FG);
+        }
+        ExtensionHostStatus::Running if !state.loaded => {
+            draw_extensions_notice_at(&clip, sidebar, installed_top.max(sidebar.y + SIDEBAR_HEADER_HEIGHT + 60.0), "正在读取扩展…", "等待扩展宿主返回扩展清单。", EDITOR_FG, TEXT_MUTED);
+        }
+        ExtensionHostStatus::Running if state.extensions.is_empty() => {
+            draw_extensions_notice_at(&clip, sidebar, installed_top.max(sidebar.y + SIDEBAR_HEADER_HEIGHT + 60.0), "未发现已安装扩展", "可在上方商店搜索并安装 VS Code 扩展（Open VSX）。", EDITOR_FG, TEXT_MUTED);
+        }
         ExtensionHostStatus::Running => {
-            let clip = painter.with_clip_rect(er(sidebar));
-            for card in extension_sidebar_cards(sidebar, &state.extensions) {
-                let Some(info) = state.extensions.get(card.extension) else {
-                    continue;
-                };
+            for card in extension_sidebar_cards_at(sidebar, &state.extensions, installed_top) {
+                let Some(info) = state.extensions.get(card.extension) else { continue; };
+                if card.rect.bottom() < sidebar.y + SIDEBAR_HEADER_HEIGHT || card.rect.y > sidebar.bottom() { continue; }
                 draw_extension_card(&clip, app, info, &card);
             }
         }
     }
 }
 
-fn draw_extensions_notice(
+fn draw_extensions_notice_at(
     painter: &Painter,
     sidebar: Rect,
+    top_y: f32,
     title: &str,
     detail: &str,
     accent: u32,
@@ -1337,45 +1367,19 @@ fn draw_extensions_notice(
 ) {
     let x = sidebar.x + 16.0;
     let width = (sidebar.w - 32.0).max(0.0);
-    let y = sidebar.y + SIDEBAR_HEADER_HEIGHT + 18.0;
+    let y = top_y;
     let tile = Rect::new(x, y, 30.0, 30.0);
     fill_r(painter, tile, 5, ICON_TILE_BG);
-    icons::draw(
-        painter,
-        IconKind::Extensions,
-        icon_rect(tile, 17.0),
-        col(accent),
-        col(ICON_TILE_BG),
-    );
+    icons::draw(painter, IconKind::Extensions, icon_rect(tile, 17.0), col(accent), col(ICON_TILE_BG));
     let title_y = y + 48.0;
-    painter.text(
-        pos(x, title_y),
-        Align2::LEFT_TOP,
-        title,
-        font_bold(13.0),
-        col(SIDEBAR_FG),
-    );
+    painter.text(pos(x, title_y), Align2::LEFT_TOP, title, font_bold(13.0), col(SIDEBAR_FG));
     let detail_y = title_y + 26.0;
     if detail_y + 12.0 < sidebar.bottom() {
         let mut job = LayoutJob::default();
         job.wrap.max_width = width;
-        job.append(
-            detail,
-            0.0,
-            TextFormat {
-                font_id: font_ui(12.0),
-                color: col(detail_color),
-                ..Default::default()
-            },
-        );
+        job.append(detail, 0.0, TextFormat { font_id: font_ui(12.0), color: col(detail_color), ..Default::default() });
         let galley = painter.layout_job(job);
-        let clip = painter.with_clip_rect(er(Rect::new(
-            sidebar.x,
-            detail_y - 2.0,
-            sidebar.w,
-            (sidebar.bottom() - detail_y).max(0.0),
-        )));
-        clip.galley(pos(x, detail_y), galley, col(detail_color));
+        painter.galley(pos(x, detail_y), galley, col(detail_color));
     }
 }
 
@@ -1427,14 +1431,15 @@ fn draw_extension_card(
     );
 
     let text_x = card.rect.x + EXTENSION_CARD_PADDING + 32.0 + 10.0;
-    let text_right = card
-        .activate
+    let right_limit = card
+        .uninstall
+        .or(card.activate)
         .map(|button| button.x - 6.0)
         .unwrap_or(card.rect.right() - EXTENSION_CARD_PADDING);
     let header_text = Rect::new(
         text_x,
         header_top,
-        (text_right - text_x).max(0.0),
+        (right_limit - text_x).max(0.0),
         EXTENSION_HEADER_HEIGHT,
     );
     let header_clip = painter.with_clip_rect(er(header_text));
@@ -1484,6 +1489,22 @@ fn draw_extension_card(
             label,
             font_bold(11.0),
             col(BUTTON_FG),
+        );
+    }
+    if let Some(button) = card.uninstall {
+        let hit = Hit::ExtensionUninstall {
+            extension_id: info.id.clone(),
+        };
+        let t = hover_t(painter, app, &hit);
+        let button_bg = mix_color(BUTTON_SECONDARY_BG, BUTTON_SECONDARY_HOVER, t);
+        fill_r(painter, button, 4, button_bg);
+        stroke_r(painter, button, 4, mix_color(SIDEBAR_BORDER, TOAST_ERROR, t * 0.6), 1.0);
+        painter.with_clip_rect(er(button)).text(
+            pos(button.x + button.w / 2.0, button.y + button.h / 2.0),
+            Align2::CENTER_CENTER,
+            "卸载",
+            font_bold(11.0),
+            col(mix_color(BUTTON_FG, TOAST_ERROR, t * 0.35)),
         );
     }
 
