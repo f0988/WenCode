@@ -264,7 +264,7 @@ impl GtkView {
     }
 
     fn apply_settings(&self) {
-        let Some(settings) = self.webview.settings() else { return; };
+        let Some(settings) = WebViewExt::settings(&self.webview) else { return; };
         settings.set_enable_javascript(self.options.enable_scripts);
         settings.set_enable_developer_extras(
             self.options.devtools && self.config.runtime.allow_devtools,
@@ -292,7 +292,7 @@ impl GtkView {
         self.webview.set_background_color(&color);
         if let Some(window) = &self.window {
             if let Some(screen) = gtk::prelude::GtkWindowExt::screen(window) {
-                if let Some(visual) = gdk::prelude::ScreenExt::rgba_visual(&screen) {
+                if let Some(visual) = screen.rgba_visual() {
                     window.set_visual(Some(&visual));
                 }
             }
@@ -466,7 +466,7 @@ pub(crate) fn create_view(
     let script = UserScript::new(
         BRIDGE_SCRIPT,
         UserContentInjectedFrames::AllFrames,
-        UserScriptInjectionTime::DocumentStart,
+        UserScriptInjectionTime::Start,
         &[],
         &[],
     );
