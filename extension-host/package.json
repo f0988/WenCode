@@ -1,7 +1,7 @@
 {
   "name": "@wencode/extension-host-webview",
   "version": "0.1.0",
-  "description": "WenCode Webview 的 VS Code Extension Host 兼容层（JSON-RPC over stdio）",
+  "description": "WenCode 的 Node.js 扩展宿主主通路与 VS Code Webview 兼容层（JSON-RPC over stdio）",
   "license": "MIT OR Apache-2.0",
   "private": true,
   "main": "src/index.js",
@@ -16,6 +16,6 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node test/frame.test.js && node test/rpc.test.js && node test/host-client.test.js && node test/webview-api.test.js"
+    "test": "node test/frame.test.js && node test/rpc.test.js && node test/host-client.test.js && node test/webview-api.test.js && node test/extension-host.test.js"
   }
 }

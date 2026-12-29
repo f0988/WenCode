@@ -49,8 +49,6 @@ pub enum CommandId {
     FocusRunDebug,
     /// 聚焦扩展视图。
     FocusExtensions,
-    /// 刷新已安装扩展列表。
-    RefreshExtensions,
     /// 切换主侧栏。
     ToggleSidebar,
     /// 切换底部面板。
@@ -224,11 +222,6 @@ pub const COMMANDS: &[CommandDef] = &[
         id: CommandId::FocusExtensions,
         title: "查看: 显示扩展",
         keybinding: "Ctrl+Shift+X",
-    },
-    CommandDef {
-        id: CommandId::RefreshExtensions,
-        title: "扩展: 刷新已安装扩展",
-        keybinding: "",
     },
     CommandDef {
         id: CommandId::ToggleSidebar,

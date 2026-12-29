@@ -4,6 +4,7 @@
 //! 保证“画在哪里”与“点在哪里”永远一致。
 
 use crate::commands::MenuEntry;
+use crate::extensions::{ExtensionInfo, ExtensionStatus};
 use crate::theme::*;
 
 /// 逻辑坐标矩形（左上角 + 宽高，单位：逻辑像素 / egui point）。
@@ -246,17 +247,6 @@ impl Layout {
 /// 标题栏各控件矩形：`(侧栏开关, 面板开关, 最小化, 最大化, 关闭)`。
 pub fn title_bar_controls(title_bar: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
     let h = title_bar.h;
-    if cfg!(target_os = "macos") {
-        // macOS 交通灯在左侧：关闭 / 最小化 / 放大。
-        let y = title_bar.y;
-        let slot = 28.0;
-        let close = Rect::new(title_bar.x + 8.0, y, slot, h);
-        let min = Rect::new(close.right(), y, slot, h);
-        let max = Rect::new(min.right(), y, slot, h);
-        let panel_toggle = Rect::new(title_bar.right() - TITLE_ACTION_WIDTH, y, TITLE_ACTION_WIDTH, h);
-        let sidebar_toggle = Rect::new(panel_toggle.x - TITLE_ACTION_WIDTH, y, TITLE_ACTION_WIDTH, h);
-        return (sidebar_toggle, panel_toggle, min, max, close);
-    }
     let close = Rect::new(title_bar.right() - WINDOW_CONTROL_WIDTH, title_bar.y, WINDOW_CONTROL_WIDTH, h);
     let max = Rect::new(close.x - WINDOW_CONTROL_WIDTH, title_bar.y, WINDOW_CONTROL_WIDTH, h);
     let min = Rect::new(max.x - WINDOW_CONTROL_WIDTH, title_bar.y, WINDOW_CONTROL_WIDTH, h);
@@ -267,12 +257,7 @@ pub fn title_bar_controls(title_bar: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
 
 /// 标题栏菜单项矩形。
 pub fn menu_title_rects(title_bar: Rect, titles: &[&str]) -> Vec<Rect> {
-    let start_x = if cfg!(target_os = "macos") {
-        title_bar.x + 8.0 + 28.0 * 3.0 + 12.0
-    } else {
-        title_bar.x + 8.0
-    };
-    let mut x = start_x;
+    let mut x = title_bar.x + 8.0;
     let mut out = Vec::with_capacity(titles.len());
     for title in titles {
         let w = estimate_text_width(title, 13.0) + 16.0;
@@ -487,8 +472,158 @@ pub fn search_case_toggle_rect(sidebar: Rect) -> Rect {
     Rect::new(input.x + 2.0, input.bottom() + 6.0, 24.0, 20.0)
 }
 
+/// 搜索“整词匹配”切换按钮。
+pub fn search_whole_word_toggle_rect(sidebar: Rect) -> Rect {
+    let input = search_input_rect(sidebar);
+    Rect::new(input.x + 30.0, input.bottom() + 6.0, 32.0, 20.0)
+}
+
+/// 搜索“正则表达式”切换按钮。
+pub fn search_regex_toggle_rect(sidebar: Rect) -> Rect {
+    let input = search_input_rect(sidebar);
+    Rect::new(input.x + 66.0, input.bottom() + 6.0, 30.0, 20.0)
+}
+
+/// 搜索包含过滤输入框。
+pub fn search_include_input_rect(sidebar: Rect) -> Rect {
+    let input = search_input_rect(sidebar);
+    Rect::new(
+        input.x,
+        input.bottom() + 30.0,
+        ((input.w - 4.0) / 2.0).max(20.0),
+        22.0,
+    )
+}
+
+/// 搜索排除过滤输入框。
+pub fn search_exclude_input_rect(sidebar: Rect) -> Rect {
+    let include = search_include_input_rect(sidebar);
+    Rect::new(include.right() + 4.0, include.y, include.w, include.h)
+}
+
+// ------------------------------------------------------------------ 扩展侧栏
+
+/// 扩展卡片与侧栏左右边缘的留白。
+pub const EXTENSION_CARD_MARGIN: f32 = 10.0;
+/// 扩展卡片之间的垂直间距。
+pub const EXTENSION_CARD_GAP: f32 = 10.0;
+/// 卡片内部四周留白（顶部也用于首个内容行的起点）。
+pub const EXTENSION_CARD_PADDING: f32 = 12.0;
+/// 卡片头部的固定高度（图标、名称、版本与状态）。
+pub const EXTENSION_HEADER_HEIGHT: f32 = 44.0;
+/// 描述或错误文本单行占用的高度。
+pub const EXTENSION_TEXT_LINE_HEIGHT: f32 = 18.0;
+/// 命令列表标题行高度。
+pub const EXTENSION_COMMANDS_LABEL_HEIGHT: f32 = 18.0;
+/// 单个扩展命令行的高度。
+pub const EXTENSION_COMMAND_HEIGHT: f32 = 26.0;
+/// 相邻命令行之间的间距。
+pub const EXTENSION_COMMAND_GAP: f32 = 2.0;
+/// 卡片底部留白。
+pub const EXTENSION_CARD_BOTTOM_PADDING: f32 = 10.0;
+/// 卡片头部“激活”按钮的尺寸。
+pub const EXTENSION_ACTIVATE_WIDTH: f32 = 66.0;
+pub const EXTENSION_ACTIVATE_HEIGHT: f32 = 24.0;
+
+fn extension_card_has_error(info: &ExtensionInfo) -> bool {
+    info.error
+        .as_deref()
+        .is_some_and(|error| !error.trim().is_empty())
+}
+
+/// 扩展侧栏的单张卡片以及卡片内可点击控件的矩形。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtensionCardLayout {
+    /// 对应 `ExtensionsState::extensions` 中的下标。
+    pub extension: usize,
+    /// 整张卡片（同时用作悬停 / 背景的绘制范围）。
+    pub rect: Rect,
+    /// “激活”按钮；仅在扩展未激活或激活失败时存在。
+    pub activate: Option<Rect>,
+    /// 与扩展命令贡献一一对应的按钮矩形。
+    pub commands: Vec<Rect>,
+}
+
+/// 扩展侧栏的标题右侧按钮（刷新宿主清单或失败后重试）。
+pub fn extension_refresh_rect(sidebar: Rect) -> Rect {
+    Rect::new(
+        sidebar.right() - 28.0,
+        sidebar.y + 6.0,
+        22.0,
+        22.0,
+    )
+}
+
+/// 按扩展清单计算侧栏卡片和命令按钮的几何；渲染与命中测试共用这一结果。
+///
+/// 文本只显示单行并在卡片内裁剪，因此每张卡片的高度完全由描述、错误和命令数量决定。
+pub fn extension_sidebar_cards(
+    sidebar: Rect,
+    extensions: &[ExtensionInfo],
+) -> Vec<ExtensionCardLayout> {
+    let x = sidebar.x + EXTENSION_CARD_MARGIN;
+    let w = (sidebar.w - EXTENSION_CARD_MARGIN * 2.0).max(0.0);
+    let inner_w = (w - EXTENSION_CARD_PADDING * 2.0).max(0.0);
+    let mut y = sidebar.y + SIDEBAR_HEADER_HEIGHT + 8.0;
+    let mut cards = Vec::with_capacity(extensions.len());
+
+    for (index, info) in extensions.iter().enumerate() {
+        let top = y;
+        let header_top = top + EXTENSION_CARD_PADDING;
+        let mut cursor = header_top + EXTENSION_HEADER_HEIGHT;
+        let has_description = !info.description.trim().is_empty();
+        let has_error = extension_card_has_error(info);
+        if has_description {
+            cursor += EXTENSION_TEXT_LINE_HEIGHT;
+        }
+        if has_error {
+            cursor += EXTENSION_TEXT_LINE_HEIGHT;
+        }
+        if has_description || has_error {
+            cursor += 4.0;
+        }
+
+        let mut command_rects = Vec::with_capacity(info.commands.len());
+        if !info.commands.is_empty() {
+            cursor += EXTENSION_COMMANDS_LABEL_HEIGHT;
+            for _ in &info.commands {
+                command_rects.push(Rect::new(
+                    x + EXTENSION_CARD_PADDING,
+                    cursor,
+                    inner_w,
+                    EXTENSION_COMMAND_HEIGHT,
+                ));
+                cursor += EXTENSION_COMMAND_HEIGHT + EXTENSION_COMMAND_GAP;
+            }
+            cursor -= EXTENSION_COMMAND_GAP;
+            cursor += 6.0;
+        }
+
+        let height = (cursor - top + EXTENSION_CARD_BOTTOM_PADDING).max(0.0);
+        let rect = Rect::new(x, top, w, height);
+        let activate = if matches!(info.status, ExtensionStatus::Inactive | ExtensionStatus::Failed) {
+            Some(Rect::new(
+                rect.right() - EXTENSION_CARD_PADDING - EXTENSION_ACTIVATE_WIDTH,
+                header_top + 4.0,
+                EXTENSION_ACTIVATE_WIDTH,
+                EXTENSION_ACTIVATE_HEIGHT,
+            ))
+        } else {
+            None
+        };
+        cards.push(ExtensionCardLayout {
+            extension: index,
+            rect,
+            activate,
+            commands: command_rects,
+        });
+        y = rect.bottom() + EXTENSION_CARD_GAP;
+    }
+    cards
+}
+
 /// 搜索结果区域距输入框底部的偏移。
-pub const SEARCH_RESULTS_OFFSET: f32 = 56.0;
+pub const SEARCH_RESULTS_OFFSET: f32 = 108.0;
 
 /// 底部面板标签矩形列表（问题 / 输出 / 调试控制台 / 终端）。
 pub fn panel_tab_rects(panel_header: Rect, titles: &[&str]) -> Vec<Rect> {

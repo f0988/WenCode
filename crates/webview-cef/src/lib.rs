@@ -349,9 +349,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wencode-cef-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let candidate = dir.join(runtime_library_candidates()[0]);
-        if let Some(parent) = candidate.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
         std::fs::write(&candidate, b"stub").unwrap();
         assert!(looks_like_runtime_dir(&dir));
         let status = detect_runtime(&CefConfig {

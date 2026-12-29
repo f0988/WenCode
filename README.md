@@ -1,13 +1,13 @@
 # WenCode
 
-WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模式自绘界面来模仿 VS Code 的外观与交互。
+WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模式自绘界面，并带有一个最小可用的 Node.js 扩展宿主。
 
-> 当前定位说明（重要）：本仓库目前是**早期原型**，由两套尚未接通的部分组成——
-> 1. `wencode-ide` / `wencode-ide-core`：egui 自绘的编辑器外壳（标签页、资源管理器、搜索、命令面板、输入状态机）；
-> 2. `webview-*` / `extension-host`：独立的 Webview 与扩展宿主兼容层实验。
->
-> “兼容 VS Code 扩展生态”“高性能”目前只是**目标**，不是已经达到的能力。
-> 详细完成度见下文 [实现现状与已知限制](#实现现状与已知限制)。
+当前由三部分构成：
+1. `wencode-ide` / `wencode-ide-core`：egui 自绘的编辑器外壳（标签页、资源管理器、搜索、命令面板、输入状态机），以及扩展侧栏和宿主会话；
+2. `extension-host` + `extensions/`：已接入 IDE 的扩展主通路——发现扩展、按需激活、命令贡献、消息通知和向当前编辑器插入文本；
+3. `webview-*` 与 `extension-host` 的 `WebviewApi`：仍独立的 Webview 兼容层实验，尚未接入上述扩展主通路。
+
+“兼容 VS Code 扩展生态”“高性能”目前只是**目标**，不是已经达到的能力。扩展主通路只实现最小 `vscode` API 子集，详见下文 [实现现状与已知限制](#实现现状与已知限制)。
 
 
 ---
@@ -17,6 +17,7 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 ### 环境要求
 
 - Rust 工具链 **1.89 及以上**（编辑内核 `cosmic-text` 0.19 的最低要求）
+ - Node.js **18 及以上**，用于运行扩展宿主；Windows / Linux / macOS 均可从源码启动。
 
 
 ### 主要第三方库
@@ -43,26 +44,50 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 | 文本编辑、撤销重做、行编辑、选区 | ◐ | 基于 `cosmic-text` 编辑内核（`Editor` 缓冲与基于变更的撤销重做，最多 300 条变更 / 48 MB）；文档对外仍提供按行接口，高亮与渲染尚未直接复用内核布局 |
 | 语法高亮 | ◐ | `syntect` 逐行缓存，不是增量 / 语义高亮 |
 | 资源管理器文件树 | ◐ | 懒加载，`MAX_DIR_ENTRIES = 2000` 截断 |
-| 全文搜索 | ◐ | 后台线程执行（请求序号防过期结果），有文件数 / 大小 / 匹配数上限；忽略规则见 `workspace.rs` |
+| 全文搜索 | ◐ | 同步遍历，有文件数 / 大小 / 匹配数上限；忽略规则见 `workspace.rs` |
 | 文件编码 | ◐ | 可读写 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE，保存时按原编码写入同目录临时文件并原子重命名；其它编码（如 GBK）以只读方式打开并提示，避免写回损坏原文件 |
-| 扩展侧栏 / 扩展激活 / 命令贡献 | ⬜ | 侧边栏为静态展示层，未读取已安装扩展、未绑定贡献点 |
-| 扩展宿主与 IDE 主程序的调用链 | ◐ | `crates/wencode-ide-core/src/host_link.rs` 接入了 JSON-RPC 2.0 桥接（Content-Length 分帧、请求序号、能力缓存）；`CommandId::FocusExtensions` 会发出 `host/capabilities`；`wencode-ide` 会懒启动 `webview-host`（`WENCODE_WEBVIEW_HOST` / 同目录 / PATH）、启动后自动握手探测能力、在扩展侧边栏显示连接/能力状态，并在退出时发送 `host/shutdown`；通过 stdio Content-Length 帧双向收发。扩展激活、贡献点与状态同步仍未实现 |
-| 集成终端 | ◐ | `crates/wencode-ide-core/src/terminal.rs` 提供基于 PTY 的终端状态机；`wencode-ide` 负责进程启动、读写与渲染。问题 / 输出 / 调试控制台 / 端口面板仍为占位 |
-| Webview 兼容层（`extension-host` + `webview-*`） | ◐ | 仅覆盖 Webview 相关 API；不含 `commands` / `workspace` / `window` 等核心 API |
-| 扩展安全模型 | ◐ | 有 CSP、`localResourceRoots`、归属校验；无扩展沙箱、权限声明与签名校验 |
-| 设置持久化、多窗口、远程开发、国际化 | ⬜ | 界面文案为硬编码中文 |
-| 构建与发布工程化 | ◐ | 已添加 GitHub Actions CI（Linux/Windows/macOS 运行 `cargo test --workspace --all-targets --locked`，extension-host 运行 Node 测试）；仍无安装器、签名与发布包 |
+| 扩展侧栏 / 扩展激活 / 命令贡献 | ◐ | 侧栏读取真实宿主中的扩展，显示状态、错误、激活/重试按钮及 `contributes.commands`；命令同时在命令面板列出并可执行。只支持清单命令贡献，不是完整贡献点系统 |
+| 扩展宿主与 IDE 主程序的调用链 | ✅ | `crates/wencode-ide/src/app_ui.rs` 启动 Node 宿主并管理 stdio 线程，`crates/wencode-ide-core/src/host_link.rs` 负责 Content-Length JSON-RPC 会话；支持启动握手、扩展列表/激活/命令执行、通知、失败显示与刷新重试、切换工作区后重启 |
+| 终端 / 问题 / 输出 / 调试面板 | ⬜ | 标签页为占位提示，未接入真实 shell、LSP 或 DAP |
+| Webview 兼容层（`webview-*` / `WebviewApi`） | ◐ | 独立于扩展主通路的兼容层，仅覆盖 Webview 相关 API，尚未接入 IDE 的扩展侧栏或 Webview 面板 |
+| 扩展安全模型 | ◐ | Webview 侧有 CSP、`localResourceRoots`、归属校验；扩展主通路运行在普通 Node 进程中，无沙箱、权限声明与签名校验 |
+| 设置持久化、多窗口、远程开发、国际化 | ⬜ | 界面文案为硬编码中文；扩展的 Memento 也仅保存在宿主内存中 |
+| 构建与发布工程化 | ⬜ | 无 CI 流水线、安装器、签名与发布包；扩展宿主依赖仓库内的 Node.js 脚本和系统 Node.js |
 
 已知限制：
 
-- 核心状态机 `crates/wencode-ide-core/src/app.rs` 仍偏大，但已按职责拆分为同模块的多个文件（`app_types.rs` / `app_core.rs` / `app_terminal.rs` / `app_input.rs` / `app_actions.rs` / `app_tests.rs`，通过 `include!` 保持模块私有访问）；查找算法在 `app_find.rs`。生产路径中只剩 `crates/wencode-ide-core/src/syntax.rs` 主题回退处一处 `expect`（`syntect` 默认主题集为空时才会触发）。
-- 主程序 `crates/wencode-ide` 不直接依赖 `webview-*`，也不启动 Node 扩展宿主；桥接状态机在
-  `crates/wencode-ide-core/src/host_link.rs`（依赖 `webview-core` 的协议成员）。GUI 层已可懒启动
-  `webview-host` 并通过 stdio Content-Length 帧收发 `host/capabilities` 等请求，但扩展激活、
-  贡献点、Webview/扩展消息路由与状态同步仍未实现。
-- 工作区搜索与文件夹打开/刷新已改为后台任务；但资源管理器展开单个目录时的懒加载仍是同步读取。大仓库下结果可能被上限截断。
+- 核心状态机 `crates/wencode-ide-core/src/app.rs` 仍是单体模块（输入事件、资源管理器、搜索、面板混在一起）；
+  查找算法已拆到 `crates/wencode-ide-core/src/app_find.rs`，其余待继续按功能拆分。生产路径中只剩
+  `crates/wencode-ide-core/src/syntax.rs` 主题回退处一处 `expect`（`syntect` 默认主题集为空时才会触发）。
+- 扩展主通路目前只有最小 `vscode` API 子集：命令注册/执行、文本消息通知、工作区路径，以及
+  非标准的 `vscode.editor.insertText(text)`（写入当前可写编辑器）。不支持完整编辑器 API、
+  菜单/快捷键贡献，或从 `require('vscode')` 创建 Webview。扩展以普通 Node 进程权限运行。
+- IDE 通过系统 `node`（或 `WENCODE_NODE`）启动仓库中的 `extension-host/src/extension-host.js`；
+  可从工作目录、可执行文件祖先或源码路径查找脚本，也可用 `WENCODE_EXTENSION_HOST` 指定。
+  额外扩展目录由 `WENCODE_EXTENSIONS_DIRS` 指定；切换工作区会重启宿主，扩展内存状态不保留。
+- 搜索与目录读取是同步模型，会占用 UI 线程；大仓库下结果可能被上限截断。
 - `crates/webview-cef` 只是预留接入层，没有真实 CEF 集成。
-- 已配置 GitHub Actions CI（`cargo test --workspace --all-targets --locked` + extension-host Node 测试）；但不同平台/本地环境仍可能暴露构建或运行时问题。
+
+## 扩展主通路
+
+```text
+wencode-ide（egui）── 扩展侧栏 / 命令面板 / 活动编辑器
+  │ stdin/stdout：Content-Length 分帧 + JSON-RPC 2.0
+  ▼
+Node.js extension-host/src/extension-host.js
+  └─ 读取 package.json → 按需激活 → 命令处理器里的 require('vscode') 最小 API
+```
+
+在仓库根目录运行 `cargo run -p wencode-ide -- .`，点击活动栏的扩展图标即可看到内置的
+「WenCode 示例工具」。激活后从侧栏或 `Ctrl+Shift+P` 命令面板执行「WenCode 示例: 插入当前时间」，
+文本会插入到当前编辑器光标处；若没有打开编辑器会收到提示。示例扩展位于
+[`extensions/wencode.sample-tools`](extensions/wencode.sample-tools/package.json)，可作为编写的起点。
+
+宿主扫描仓库内置 `extensions/`、`--extensions-dir` / `WENCODE_EXTENSIONS_DIRS` 指定的目录、
+工作区的 `.wencode/extensions` 和用户目录的 `.wencode/extensions`。扩展清单通过
+`contributes.commands` 贡献命令，通过 `activationEvents` 声明启动事件。IDE 启动时拉起 Node
+宿主；停止、出错或切换工作区后按需重启，扩展侧栏右上角的刷新按钮可重新读取列表或重试。
+协议、清单样例、最小 API 与限制见 [`extension-host/README.md`](extension-host/README.md)。
 
 
 
@@ -96,7 +121,7 @@ webview-host（Rust 宿主进程）
 | `crates/webview-linux` | WebKitGTK 后端：专用 GTK 线程主循环、`WebKitWebView` 嵌入、URI scheme 处理器、`v2_40` 异步 JS 求值 |
 | `crates/webview-macos` | WKWebView 后端：主线程调度、`NSView` 宿主窗口、`WKNavigationDelegate` / `WKURLSchemeHandler` / `WKScriptMessageHandler`，C shim 由 `build.rs` 用 `cc` 编译 |
 | `crates/webview-cef` | CEF 后端预留层：配置、运行时探测、`CefRuntime` 接入点（未提供真实 CEF 集成） |
-| `extension-host` | Node.js ≥ 18 包 `@wencode/extension-host-webview`：分帧传输、RPC、宿主客户端、`Webview` / `WebviewPanel` / `WebviewView` / `WebviewPanelSerializer` / `WebviewViewProvider` 兼容层及单元测试 |
+| `extension-host` | Node.js ≥ 18 包 `@wencode/extension-host-webview`：扩展主通路宿主与最小 `vscode` API；Webview 支路的分帧传输、RPC、宿主客户端及 `Webview` / `WebviewPanel` / `WebviewView` / `WebviewPanelSerializer` / `WebviewViewProvider` 兼容层 |
 
 详细协议、API 语义与用法见 [`extension-host/README.md`](extension-host/README.md)。
 
@@ -168,25 +193,20 @@ panel.webview.html = '<h1>Hello WenCode</h1>';
 
 ### 测试
 
-Node.js 兼容层测试（不需要编译 Rust）：
+扩展宿主与 Webview 兼容层测试（不需要编译 Rust，Node.js ≥ 18）：
 
 ```bash
-cd extension-host
-node test/frame.test.js
-node test/rpc.test.js
-node test/host-client.test.js
-node test/webview-api.test.js
+npm test --prefix extension-host
 ```
 
 Rust 侧测试（需要可用的平台开发环境与编译授权）：
 
 ```bash
-cargo test -p webview-core
-cargo test -p webview-vscode
+cargo test --workspace --all-targets --locked
 ```
 
-> 说明：当前实现严格按任务要求未执行 Rust 编译；首次构建时 Cargo 可能会更新 `Cargo.lock`
-> 以补全新引入的依赖解析结果。
+扩展宿主的单元与主通路测试会覆盖真实的 stdio 子进程；若当前沙箱禁止创建带管道的子进程，
+该项会自动跳过，其余测试仍会运行。原生 GUI 仍需要对应平台的构建环境与图形会话。
 
 ## 许可证
 

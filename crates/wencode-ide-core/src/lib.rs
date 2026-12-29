@@ -36,6 +36,9 @@ pub use app::{
 };
 pub use commands::{CommandId, MenuEntry};
 pub use document::{Cursor, Document, Eol, Language, Selection};
+pub use extensions::{
+    ExtensionCommand, ExtensionHostStatus, ExtensionInfo, ExtensionStatus, ExtensionsState,
+};
 pub use host_link::{HostIn, HostLink};
 pub use layout::{Layout, Rect};
 pub use terminal::{Terminal, TerminalSelection, TerminalState, TerminalStatus};

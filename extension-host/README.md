@@ -1,11 +1,20 @@
 # @wencode/extension-host-webview
 
-WenCode Webview 子系统的 **Node.js Extension Host 兼容层**。它把 VS Code Webview API
+WenCode 的 Node.js **扩展宿主主通路**与 **Webview 兼容层**。
+
+扩展主通路已接入 Rust 原生 IDE：IDE 启动 Node 进程，宿主发现并激活扩展、执行命令，
+再把文本插入与消息通知回传给编辑器。它只实现一套很小的 `vscode` API 子集，
+不是完整的 VS Code Extension Host。另一个独立支路把 VS Code Webview API
 （`createWebviewPanel` / `WebviewPanel` / `WebviewView` / `WebviewViewProvider` /
-`WebviewPanelSerializer` 等）映射为 `webview-host` 的 JSON-RPC over stdio 协议，
-使扩展可以在 Node.js 环境中以与 VS Code 接近的语义驱动原生 Webview。
+`WebviewPanelSerializer` 等）映射到 `webview-host` 的 JSON-RPC over stdio 协议。
 
 ```text
+wencode-ide（egui）── 扩展侧栏 / 命令面板
+  │ stdin/stdout: Content-Length + JSON-RPC 2.0
+  ▼
+extension-host.js ── 按清单发现/激活 ── require('vscode') 的最小 API
+
+Webview 支路（独立兼容层）：
 Extension Host (Node.js)
   └─ WebviewApi / WebviewHostClient     本包
        │  stdio: Content-Length + JSON 帧
@@ -13,8 +22,106 @@ Extension Host (Node.js)
 webview-host（Rust）── webview-core ── 平台后端（WebView2 / WebKitGTK / WKWebView / CEF）
 ```
 
-包内置 TypeScript 类型声明（`src/index.d.ts`，通过 `package.json` 的 `types`/`exports`
-暴露），TypeScript 扩展项目无需额外安装 `@types/vscode` 即可获得本包接口的补全与类型检查。
+包为既有 Webview 客户端提供 TypeScript 类型声明（`src/index.d.ts`，通过
+`package.json` 的 `types`/`exports` 暴露）。扩展运行时的 `vscode` API 由宿主按扩展隔离注入，
+不依赖 `@types/vscode` 才能运行。
+
+## 扩展主通路（IDE 实际接入）
+
+`wencode-ide` 启动时运行 `node extension-host/src/extension-host.js`，之后通过标准输入输出
+交换 `Content-Length` 分帧的 JSON-RPC 2.0 消息；`stderr` 与宿主重定向的 `console.log`
+仅作诊断，不混入协议。IDE 打开扩展侧栏或按 `Ctrl+Shift+P` 输入扩展命令名即可使用。
+仓库自带的 `extensions/wencode.sample-tools` 是可直接运行的样例：激活后在编辑器插入
+当前时间或显示欢迎通知。
+
+### 发现扩展与启动参数
+
+宿主扫描以下位置的**直接子目录**，每个目录需有 `package.json`（无效清单记到 stderr 并跳过）：
+
+1. 内置目录：默认是仓库的 `extensions/`，可用 `--builtin-dir` 改写或 `--no-builtin` 关闭；
+2. `--extensions-dir <dir>`（可重复）指定的额外目录；IDE 从环境变量
+   `WENCODE_EXTENSIONS_DIRS` 读取这些目录，多个路径使用操作系统的路径列表分隔符；
+3. 工作区下的 `.wencode/extensions`；
+4. 用户目录下的 `.wencode/extensions`（`--no-user-extensions` 可关闭）。
+
+同一 id 先扫描到的目录优先。id 为 `<publisher>.<name>`，清单没有 publisher 时就是 `name`。
+IDE 默认在 `PATH` 中查找 `node`；`WENCODE_NODE` 可指定 Node.js ≥ 18 的可执行文件。
+宿主脚本按当前目录、可执行文件祖先目录和源码根目录查找，也可用
+`WENCODE_EXTENSION_HOST` 指向脚本。用其他目录启动已构建的 IDE 时，相应设置这些环境变量。
+
+完整 CLI：
+
+```text
+node extension-host/src/extension-host.js [--workspace <dir>] [--extensions-dir <dir>]...
+  [--builtin-dir <dir>] [--no-builtin] [--no-user-extensions] [--help]
+```
+
+`--workspace` 除加入上面的工作区扩展目录外，也是 `vscode.workspace.workspaceFolders`
+的来源。IDE 切换工作区会重启宿主；退出或通信出错时侧栏显示原因，点右上角刷新可重试。
+
+### 清单、激活与命令
+
+```json
+{
+  "name": "hello",
+  "publisher": "acme",
+  "version": "0.1.0",
+  "displayName": "Hello",
+  "main": "./extension.js",
+  "activationEvents": ["onCommand:acme.hello"],
+  "contributes": {
+    "commands": [{ "command": "acme.hello", "title": "打招呼", "category": "Acme" }]
+  }
+}
+```
+
+扩展入口导出 `activate(context)` / 可选 `deactivate()`。声明 `*` 或 `onStartupFinished`
+的扩展在宿主启动时激活；IDE 的激活按钮、命令面板或扩展侧栏执行命令则会按需激活所属扩展。
+清单的 `contributes.commands` 是 IDE 展示的命令来源；只有扩展实际调用
+`vscode.commands.registerCommand` 注册后命令才可执行。重新激活失败后可重试；停用时宿主
+逆序调用 `deactivate` 并释放 `context.subscriptions`。`context` 提供 `subscriptions`、
+`extensionPath`、`extensionUri`、`asAbsolutePath`、`extensionMode` 以及仅在宿主进程内存中
+保存的 `globalState` / `workspaceState`（不落盘）。
+
+```js
+const vscode = require('vscode');
+exports.activate = (context) => {
+  context.subscriptions.push(vscode.commands.registerCommand('acme.hello', async () => {
+    await vscode.editor.insertText('Hello from WenCode');
+    vscode.window.showInformationMessage('已插入问候语');
+  }));
+};
+```
+
+### 运行时提供的最小 `vscode` API
+
+| 命名空间 | 已提供 |
+| --- | --- |
+| `vscode.commands` | `registerCommand`（返回 Disposable）、`executeCommand`、`getCommands` |
+| `vscode.window` | `showInformationMessage` / `showWarningMessage` / `showErrorMessage`：只发送文本通知，忽略通知按钮参数，返回 `Promise<undefined>`；`setStatusBarMessage(text)` 同样只发一条信息通知，返回空操作的 `Disposable` |
+| `vscode.workspace` | `workspaceFolders`（无工作区时为 `[]`）、`rootPath`、`asRelativePath(pathOrUri)` |
+| `vscode.editor` | **WenCode 非标准扩展**：`insertText(text)` 请求在主窗口当前可写编辑器的光标处插入文本，返回 `Promise<boolean>`；`true` 只表示通知已发出，没有活动编辑器或编辑器只读时 IDE 会提示失败 |
+| 其他 | `vscode.version`（`1.0.0-wencode`）、`vscode.Uri`、`vscode.Disposable` |
+
+目前**没有**完整的 `TextDocument` / `TextEditor` / `WorkspaceEdit`、文件系统、快速选择、输入框、
+菜单与键绑定贡献、状态栏图标，也没有从 `require('vscode')` 创建 Webview 的接口。扩展入口
+本身是运行在普通 Node 进程中的代码，可直接使用 Node 内置模块；没有沙箱、权限声明或签名校验。
+
+### 扩展主通路协议
+
+请求：
+
+| 方法 | 参数 → 结果 |
+| --- | --- |
+| `host/capabilities` | 返回 `{protocolVersion: 1, version, capabilities: {extensions, commands, editorInsert, commandNotifications}}` |
+| `extensions/list` | 返回 `{extensions: descriptor[]}`，包含 `id/publisher/name/version/displayName/description/status/error/activationEvents/commands` |
+| `extension/activate` | `{extensionId}` → `{extension: descriptor}`；失败时 descriptor 状态为 `failed` 并带 error |
+| `command/execute` | `{command, args?}` → `{ok: true, result}`；缺少处理器返回错误，宿主会按需激活贡献该命令的扩展 |
+| `host/shutdown` | 依次停用已激活扩展并返回 `{ok: true}`，随后关闭连接、结束进程 |
+
+通知（宿主 → IDE）：`extension/didChange`（`{extension: descriptor}`，状态变化）、
+`host/notify`（`{level: 'info'|'warning'|'error', message}`）、`editor/insertText`（`{text}`）。
+未知请求返回 JSON-RPC `METHOD_NOT_FOUND`，参数或命令执行错误返回结构化 JSON-RPC error。
 
 ## 模块
 
@@ -30,6 +137,9 @@ webview-host（Rust）── webview-core ── 平台后端（WebView2 / WebKi
 | `src/view.js` | `WebviewView`：`visible`、`show`、`onDidChangeVisibility`、取消令牌 |
 | `src/api.js` | `WebviewApi` 及 `window` 命名空间 |
 | `src/event.js` | `Disposable` 与事件函数 |
+| `src/extension-host.js` | 主通路宿主：发现清单、激活/停用、命令分发、通知与 CLI |
+| `src/extension-api.js` | 按扩展隔离的 `require('vscode')` 最小 API 与内存 Memento |
+| `src/index.js` | 包导出（同时包含 Webview 客户端与 `ExtensionHost`） |
 
 ## 快速开始
 
@@ -120,7 +230,7 @@ await host.close();
 - `onDidDispose`、`show(preserveFocus?)`、`dispose()`（WenCode 扩展）
 - `resolveWebviewView(view, { state }, token)` 注入的取消令牌在视图销毁时会取消。
 
-## 宿主协议方法
+## Webview 宿主协议方法（Webview 支路）
 
 所有 Webview 级请求都自动附带当前 `extensionId`，由 Rust 宿主校验归属，杜绝不同扩展
 或面板之间的消息/资源越权。
@@ -187,4 +297,5 @@ node test/frame.test.js
 node test/rpc.test.js
 node test/host-client.test.js
 node test/webview-api.test.js
+node test/extension-host.test.js
 ```

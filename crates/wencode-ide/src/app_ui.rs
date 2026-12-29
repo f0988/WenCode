@@ -2,8 +2,10 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -22,6 +24,7 @@ use wencode_ide_core::app::{
 use wencode_ide_core::commands::menus;
 use wencode_ide_core::layout::{menu_title_rects, title_bar_controls};
 use wencode_ide_core::theme::{EDITOR_FONT_SIZE, EDITOR_LINE_HEIGHT};
+use wencode_ide_core::workspace::{search_workspace_with_options, SearchOutcome};
 
 use crate::fonts;
 use crate::render;
@@ -51,20 +54,54 @@ impl Drop for TerminalRuntime {
     }
 }
 
-/// 扩展宿主（webview-host）后台线程发回 UI 线程的事件。
-enum HostEvent {
-    /// 宿主 stdout 输出字节（Content-Length 分帧 JSON-RPC）。
+/// Node 扩展宿主发回 UI 线程的事件。
+enum ExtensionEvent {
+    /// 标准输出字节（JSON-RPC 帧的任意分片）。
     Output(Vec<u8>),
-    /// 宿主进程退出。
-    Exited(Option<i32>),
-    /// 启动 / 读写 / 解码错误。
+    /// 标准错误字节；Node 宿主把 console 日志也写到这里。
+    Stderr(Vec<u8>),
+    /// 读写管道等传输错误。
     Error(String),
+    /// 标准输出已到 EOF；待进程退出后用 try_wait 收取状态。
+    Eof,
 }
 
-/// 扩展宿主进程运行时（仅存在于 egui 平台层）。
-struct HostRuntime {
-    stdin: ChildStdin,
-    rx: Receiver<HostEvent>,
+/// 扩展宿主子进程与它的 stdio 后台线程。
+struct ExtensionRuntime {
+    child: Child,
+    stdin_tx: mpsc::Sender<Vec<u8>>,
+    rx: Receiver<ExtensionEvent>,
+    stdout_closed: bool,
+}
+
+impl Drop for ExtensionRuntime {
+    fn drop(&mut self) {
+        // 重启 / 退出时结束后台 Node 进程，避免残留孤儿进程。
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 后台全文搜索发回 UI 线程的事件。
+enum SearchEvent {
+    /// 搜索完成（成功或错误）。
+    Done {
+        request_id: u64,
+        query: String,
+        outcome: Result<SearchOutcome, String>,
+    },
+}
+
+/// 后台全文搜索运行时。
+struct SearchRuntime {
+    rx: Receiver<SearchEvent>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for SearchRuntime {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// 工作区文件监视句柄（`notify` 跨平台文件监视）。
@@ -83,17 +120,14 @@ pub struct WenCodeApp {
     watcher: Option<WatchHandle>,
     watched_root: Option<PathBuf>,
     last_fs_refresh_ms: u64,
-    /// 待发给扩展宿主的 JSON-RPC 帧（宿主未就绪时暂存，连接后冲刷）。
-    host_outbox: Vec<Vec<u8>>,
-    /// 当前扩展宿主运行时（未启动或已退出时为 None）。
-    host_runtime: Option<HostRuntime>,
-    /// 宿主启动失败后置为 true，避免每帧重试刷屏。
-    host_start_failed: bool,
-    /// 后台工作区任务（打开/刷新/搜索）结果通道。
-    workspace_bg_tx: mpsc::Sender<InputEvent>,
-    workspace_bg_rx: Receiver<InputEvent>,
+    /// 当前 Node 扩展宿主运行时（未启动或已失败时为 None）。
+    extension_runtime: Option<ExtensionRuntime>,
+    /// 最近一次启动宿主时使用的工作区根目录，用于检测工作区切换。
+    extension_workspace: Option<PathBuf>,
     /// 当前终端 PTY 运行时（未打开或已失败时为 None）。
     terminal_runtime: Option<TerminalRuntime>,
+    /// 当前后台全文搜索运行时。
+    search_runtime: Option<SearchRuntime>,
 }
 
 impl WenCodeApp {
@@ -118,8 +152,8 @@ impl WenCodeApp {
             .with_spacing(8.0)
             .with_padding(egui::vec2(12.0, 10.0))
             .with_default_font(fonts::font_ui(12.5));
-        let (workspace_bg_tx, workspace_bg_rx) = mpsc::channel::<InputEvent>();
-        Self {
+        let extension_workspace = app.workspace.as_ref().map(|w| w.root.clone());
+        let mut ready = Self {
             app,
             metrics_initialized: false,
             last_mouse: None,
@@ -128,13 +162,15 @@ impl WenCodeApp {
             watcher: None,
             watched_root: None,
             last_fs_refresh_ms: 0,
-            host_outbox: Vec::new(),
-            host_runtime: None,
-            host_start_failed: false,
-            workspace_bg_tx,
-            workspace_bg_rx,
+            extension_runtime: None,
+            extension_workspace,
             terminal_runtime: None,
-        }
+            search_runtime: None,
+        };
+        let mut effects = Vec::new();
+        ready.app.start_extensions(&mut effects);
+        ready.apply_effects(&cc.egui_ctx, effects);
+        ready
     }
 
     /// 供平台层（宿主管道读取线程）喂入扩展宿主发来的字节。
@@ -212,87 +248,11 @@ impl WenCodeApp {
         ctx.request_repaint();
     }
 
-    /// 确保扩展宿主进程已启动（懒启动，失败后不重复刷屏重试）。
-    fn ensure_host_runtime(&mut self, ctx: &egui::Context) {
-        if self.host_runtime.is_some() || self.host_start_failed {
-            return;
-        }
-        match spawn_webview_host(ctx.clone()) {
-            Ok(rt) => {
-                self.host_runtime = Some(rt);
-                self.host_start_failed = false;
-                self.push_toast("扩展宿主已启动".to_string(), ToastKind::Info);
-                // 启动后主动探测能力，打通 IDE ⇄ webview-host 的握手链路。
-                // 若已有待发/待响应请求（例如 FocusExtensions 已排队），则不重复发送。
-                if !self.app.host_is_connected() && self.app.host_pending() == 0 && self.host_outbox.is_empty() {
-                    let frame = self.app.frame_host_capabilities();
-                    self.host_outbox.push(frame);
-                    self.flush_host_outbox(ctx);
-                }
-            }
-            Err(err) => {
-                self.host_start_failed = true;
-                self.push_toast(format!("扩展宿主启动失败：{err}"), ToastKind::Error);
-            }
-        }
-    }
 
-    /// 将待发送帧写入宿主 stdin；写入失败时记录错误并丢弃运行时。
-    fn flush_host_outbox(&mut self, ctx: &egui::Context) {
-        if self.host_outbox.is_empty() {
-            return;
-        }
-        let mut write_err: Option<String> = None;
-        if let Some(rt) = self.host_runtime.as_mut() {
-            while let Some(frame) = self.host_outbox.first() {
-                match rt.stdin.write_all(frame).and_then(|_| rt.stdin.flush()) {
-                    Ok(()) => {
-                        self.host_outbox.remove(0);
-                    }
-                    Err(err) => {
-                        write_err = Some(format!("扩展宿主通信失败：{err}"));
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(err) = write_err {
-            self.host_runtime = None;
-            self.push_toast(err, ToastKind::Error);
-            ctx.request_repaint();
-        }
-    }
-
-    fn push_toast(&mut self, text: String, kind: ToastKind) {
-        let t = match kind {
-            ToastKind::Error => self.toasts.error(text),
-            ToastKind::Info => self.toasts.info(text),
-        };
-        t.duration(Some(Duration::from_millis(TOAST_DURATION_MS)));
-        t.show_progress_bar(false);
-        t.width(340.0);
-    }
-
-    /// 取出后台工作区任务（打开/刷新/搜索）结果并喂回核心状态机。
-    fn drain_workspace_events(&mut self, ctx: &egui::Context) {
+    /// 取出后台全文搜索结果并喂回核心状态机。
+    fn drain_search_events(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
-        while let Ok(ev) = self.workspace_bg_rx.try_recv() {
-            events.push(ev);
-        }
-        if events.is_empty() {
-            return;
-        }
-        for ev in events {
-            let fx = self.app.handle(ev);
-            self.apply_effects(ctx, fx);
-        }
-        ctx.request_repaint();
-    }
-
-    /// 取出后台宿主线程已到达的事件并喂回核心状态机。
-    fn drain_host_events(&mut self, ctx: &egui::Context) {
-        let mut events = Vec::new();
-        if let Some(rt) = &self.host_runtime {
+        if let Some(rt) = &self.search_runtime {
             while let Ok(ev) = rt.rx.try_recv() {
                 events.push(ev);
             }
@@ -300,38 +260,106 @@ impl WenCodeApp {
         if events.is_empty() {
             return;
         }
-        let mut exited = false;
         for ev in events {
             match ev {
-                HostEvent::Output(bytes) => {
-                    let fx = {
-                        let mut fx = Vec::new();
-                        self.app.on_host_bytes(&bytes, &mut fx);
-                        fx
-                    };
+                SearchEvent::Done {
+                    request_id,
+                    query,
+                    outcome,
+                } => {
+                    let fx = self.app.handle(InputEvent::WorkspaceSearchDone {
+                        request_id,
+                        query,
+                        outcome,
+                    });
                     self.apply_effects(ctx, fx);
-                }
-                HostEvent::Exited(code) => {
-                    exited = true;
-                    self.host_runtime = None;
-                    self.push_toast(
-                        format!(
-                            "扩展宿主已退出{}",
-                            code.map(|c| format!("（code {c}）")).unwrap_or_default()
-                        ),
-                        ToastKind::Error,
-                    );
-                }
-                HostEvent::Error(err) => {
-                    self.push_toast(format!("扩展宿主错误：{err}"), ToastKind::Error);
                 }
             }
         }
-        if exited {
-            // 允许后续再次尝试启动（例如用户再次打开扩展视图）。
-            self.host_start_failed = false;
-        }
         ctx.request_repaint();
+    }
+
+    /// 收取扩展宿主 stdio 事件，并在标准输出 EOF 后确认进程退出状态。
+    fn drain_extension_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rt) = &self.extension_runtime {
+            while let Ok(ev) = rt.rx.try_recv() {
+                events.push(ev);
+            }
+        }
+
+        let mut transport_error: Option<String> = None;
+        let mut saw_eof = false;
+        for ev in events {
+            match ev {
+                ExtensionEvent::Output(bytes) => self.on_host_bytes(ctx, &bytes),
+                ExtensionEvent::Stderr(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    for line in text.lines() {
+                        let line = line.trim_end();
+                        if !line.is_empty() {
+                            self.app.log(format!("[扩展宿主 stderr] {line}"));
+                        }
+                    }
+                }
+                ExtensionEvent::Error(err) => {
+                    if transport_error.is_none() {
+                        transport_error = Some(err);
+                    }
+                }
+                ExtensionEvent::Eof => saw_eof = true,
+            }
+        }
+
+        if let Some(err) = transport_error {
+            self.extension_runtime = None;
+            let fx = self.app.handle(InputEvent::ExtensionHostError(err));
+            self.apply_effects(ctx, fx);
+            return;
+        }
+        if saw_eof {
+            if let Some(rt) = &mut self.extension_runtime {
+                rt.stdout_closed = true;
+            }
+        }
+
+        let mut exit_code: Option<Option<i32>> = None;
+        let mut wait_error: Option<String> = None;
+        let mut still_running = false;
+        if let Some(rt) = &mut self.extension_runtime {
+            if rt.stdout_closed {
+                match rt.child.try_wait() {
+                    Ok(Some(status)) => exit_code = Some(status.code()),
+                    Ok(None) => still_running = true,
+                    Err(err) => wait_error = Some(format!("等待扩展宿主进程失败：{err}")),
+                }
+            }
+        }
+        if let Some(err) = wait_error {
+            self.extension_runtime = None;
+            let fx = self.app.handle(InputEvent::ExtensionHostError(err));
+            self.apply_effects(ctx, fx);
+        } else if let Some(code) = exit_code {
+            // 先释放运行时（此时进程已经退出），再喂给核心状态机。
+            self.extension_runtime = None;
+            let fx = self.app.handle(InputEvent::ExtensionHostExited(code));
+            self.apply_effects(ctx, fx);
+        } else if still_running {
+            // stdout 已关闭但进程尚未被回收；下一帧用 try_wait 再确认。
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
+    }
+
+    /// 工作区根目录变化后重启宿主，让它加载新工作区的扩展目录。
+    fn sync_extension_workspace(&mut self, ctx: &egui::Context) {
+        let root = self.app.workspace.as_ref().map(|w| w.root.clone());
+        if self.extension_workspace == root {
+            return;
+        }
+        self.extension_workspace = root;
+        let mut effects = Vec::new();
+        self.app.restart_extensions(&mut effects);
+        self.apply_effects(ctx, effects);
     }
 
     fn apply_effects(&mut self, ctx: &egui::Context, effects: Vec<Effect>) {
@@ -378,74 +406,37 @@ impl WenCodeApp {
                     let cur = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!cur));
                 }
+                Effect::ExtensionHostStart => {
+                    // 重试 / 重启时先释放旧运行时（Drop 会结束旧 Node 进程）。
+                    self.extension_runtime = None;
+                    let workspace = self.app.workspace.as_ref().map(|w| w.root.clone());
+                    match spawn_extension_host(workspace, ctx.clone()) {
+                        Ok(rt) => {
+                            self.extension_runtime = Some(rt);
+                            ctx.request_repaint();
+                        }
+                        Err(err) => {
+                            let fx = self.app.handle(InputEvent::ExtensionHostError(err));
+                            self.apply_effects(ctx, fx);
+                        }
+                    }
+                }
                 Effect::HostSend(frame) => {
-                    self.host_outbox.push(frame);
-                    self.ensure_host_runtime(ctx);
-                    self.flush_host_outbox(ctx);
+                    let mut failure: Option<String> = None;
+                    if let Some(rt) = &self.extension_runtime {
+                        if rt.stdin_tx.send(frame).is_err() {
+                            failure = Some("扩展宿主标准输入已关闭".to_string());
+                        }
+                    } else {
+                        // 启动失败已经通过 ExtensionHostError 报给用户；这里只记录不重复弹错。
+                        self.app.log("[扩展宿主] 宿主未运行，忽略待发送请求".to_string());
+                    }
+                    if let Some(err) = failure {
+                        self.extension_runtime = None;
+                        let fx = self.app.handle(InputEvent::ExtensionHostError(err));
+                        self.apply_effects(ctx, fx);
+                    }
                     ctx.request_repaint();
-                }
-                Effect::WorkspaceOpen { path, request_id } => {
-                    let tx = self.workspace_bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    let _ = thread::Builder::new()
-                        .name("wencode-open-folder".to_string())
-                        .spawn(move || {
-                            let result = wencode_ide_core::workspace::Workspace::open(&path);
-                            let _ = tx.send(InputEvent::WorkspaceOpened {
-                                request_id,
-                                path,
-                                result,
-                            });
-                            ctx2.request_repaint();
-                        });
-                }
-                Effect::WorkspaceRefresh {
-                    root,
-                    expanded,
-                    request_id,
-                } => {
-                    let tx = self.workspace_bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    let _ = thread::Builder::new()
-                        .name("wencode-refresh-workspace".to_string())
-                        .spawn(move || {
-                            let result: Result<wencode_ide_core::workspace::Workspace, String> = (|| {
-                                let mut ws = wencode_ide_core::workspace::Workspace::open(&root)?;
-                                for p in expanded {
-                                    let _ = ws.expand_dir(&p);
-                                }
-                                Ok(ws)
-                            })();
-                            let _ = tx.send(InputEvent::WorkspaceRefreshed { request_id, result });
-                            ctx2.request_repaint();
-                        });
-                }
-                Effect::WorkspaceSearch {
-                    root,
-                    query,
-                    case_sensitive,
-                    max_matches,
-                    request_id,
-                } => {
-                    let tx = self.workspace_bg_tx.clone();
-                    let ctx2 = ctx.clone();
-                    let _ = thread::Builder::new()
-                        .name("wencode-search".to_string())
-                        .spawn(move || {
-                            let outcome = wencode_ide_core::workspace::search_workspace(
-                                &root,
-                                &query,
-                                case_sensitive,
-                                max_matches,
-                            );
-                            let _ = tx.send(InputEvent::WorkspaceSearchDone {
-                                request_id,
-                                query,
-                                case_sensitive,
-                                outcome,
-                            });
-                            ctx2.request_repaint();
-                        });
                 }
                 Effect::TerminalSpawn { cols, rows, cwd } => {
                     // 先释放旧运行时（Drop 会结束旧 shell），再启动新 PTY。
@@ -497,13 +488,47 @@ impl WenCodeApp {
                         self.apply_effects(ctx, fx);
                     }
                 }
-                Effect::Exit => {
-                    // 尽力向扩展宿主发送 shutdown，随后关闭窗口。
-                    if self.host_runtime.is_some() {
-                        let frame = self.app.frame_host_shutdown();
-                        self.host_outbox.push(frame);
-                        self.flush_host_outbox(ctx);
+                Effect::WorkspaceSearch {
+                    root,
+                    options,
+                    request_id,
+                } => {
+                    // 取消上一次搜索并启动新线程，结果通过 mpsc 回到 UI 线程。
+                    self.search_runtime = None;
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel_thread = cancel.clone();
+                    let (tx, rx) = mpsc::channel();
+                    let query_event = options.query.clone();
+                    let query_thread = options.query.clone();
+                    let spawned = thread::Builder::new()
+                        .name("wencode-search".to_string())
+                        .spawn(move || {
+                            let mut options = options;
+                            options.query = query_thread;
+                            let outcome =
+                                search_workspace_with_options(&root, &options, &cancel_thread);
+                            let _ = tx.send(SearchEvent::Done {
+                                request_id,
+                                query: options.query,
+                                outcome,
+                            });
+                        });
+                    match spawned {
+                        Ok(_) => {
+                            self.search_runtime = Some(SearchRuntime { rx, cancel });
+                            ctx.request_repaint();
+                        }
+                        Err(err) => {
+                            let fx = self.app.handle(InputEvent::WorkspaceSearchDone {
+                                request_id,
+                                query: query_event,
+                                outcome: Err(format!("无法启动搜索线程：{err}")),
+                            });
+                            self.apply_effects(ctx, fx);
+                        }
                     }
+                }
+                Effect::Exit => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -519,10 +544,12 @@ impl eframe::App for WenCodeApp {
             self.app.set_metrics(char_width, EDITOR_LINE_HEIGHT);
             self.metrics_initialized = true;
         }
-        // 先处理上一帧之后到达的终端 / 扩展宿主 / 工作区后台任务事件。
+        // 先处理上一帧之后到达的终端输出 / 退出事件。
         self.drain_terminal_events(ctx);
-        self.drain_host_events(ctx);
-        self.drain_workspace_events(ctx);
+        // 扩展宿主由后台线程推送数据；stdout 字节先送入 JSON-RPC 解码器。
+        self.drain_extension_events(ctx);
+        // 后台全文搜索结果。
+        self.drain_search_events(ctx);
         let screen = ctx.screen_rect();
         let now_ms = (ctx.input(|i| i.time) * 1000.0).max(0.0) as u64;
         if (screen.width() - self.app.width).abs() > 0.01
@@ -706,6 +733,9 @@ impl eframe::App for WenCodeApp {
 
         // 本轮事件可能刚启动终端；立即再收取一次首批输出。
         self.drain_terminal_events(ctx);
+        self.drain_extension_events(ctx);
+        // 打开 / 切换工作区后需要带上新的 --workspace 重启宿主。
+        self.sync_extension_workspace(ctx);
 
         // 文件监视：磁盘变化后刷新工作区树与未修改的打开文件（节流 350ms）
         self.sync_watcher();
@@ -717,8 +747,7 @@ impl eframe::App for WenCodeApp {
         }
         if fs_changed && now_ms.saturating_sub(self.last_fs_refresh_ms) > 350 {
             self.last_fs_refresh_ms = now_ms;
-            let fx = self.app.refresh_from_disk();
-            self.apply_effects(ctx, fx);
+            self.app.refresh_from_disk();
         }
 
         // 待展示通知交给 egui-notify 渲染
@@ -1008,77 +1037,118 @@ fn spawn_terminal(
     })
 }
 
-fn webview_host_program() -> PathBuf {
-    if let Ok(p) = std::env::var("WENCODE_WEBVIEW_HOST") {
-        let p = p.trim();
-        if !p.is_empty() {
-            return PathBuf::from(p);
+/// 查找 Node 扩展宿主脚本：显式环境变量、当前目录、可执行文件祖先、源码工作区。
+fn locate_extension_host() -> Option<PathBuf> {
+    let relative = PathBuf::from("extension-host").join("src").join("extension-host.js");
+    if let Some(path) = std::env::var_os("WENCODE_EXTENSION_HOST") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
         }
     }
-    let name = if cfg!(windows) {
-        "webview-host.exe"
-    } else {
-        "webview-host"
-    };
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(&relative));
+    }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return candidate;
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            candidates.push(ancestor.join(&relative));
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(&relative),
+    );
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// 启动 Node 扩展宿主：写入线程负责 stdin，两个读取线程分别处理 stdout 与 stderr。
+fn spawn_extension_host(
+    workspace: Option<PathBuf>,
+    ctx: egui::Context,
+) -> Result<ExtensionRuntime, String> {
+    let script = locate_extension_host().ok_or_else(|| {
+        "找不到扩展宿主脚本 extension-host/src/extension-host.js；请在工作区运行，\
+         或设置 WENCODE_EXTENSION_HOST 指向脚本"
+            .to_string()
+    })?;
+    let node = std::env::var_os("WENCODE_NODE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("node"));
+    let mut command = Command::new(&node);
+    command.arg(&script);
+    if let Some(root) = workspace {
+        command.arg("--workspace").arg(root);
+    }
+    if let Some(dirs) = std::env::var_os("WENCODE_EXTENSIONS_DIRS") {
+        for dir in std::env::split_paths(&dirs) {
+            if !dir.as_os_str().is_empty() {
+                command.arg("--extensions-dir").arg(dir);
             }
         }
     }
-    PathBuf::from(name)
-}
-
-/// 启动 webview-host 子进程并创建后台 stdout/stderr/wait 线程。
-fn spawn_webview_host(ctx: egui::Context) -> Result<HostRuntime, String> {
-    let program = webview_host_program();
-    let mut cmd = Command::new(&program);
-    let backend =
-        std::env::var("WENCODE_WEBVIEW_BACKEND").unwrap_or_else(|_| "auto".to_string());
-    cmd.arg("--backend")
-        .arg(backend)
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|err| {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().map_err(|err| {
         format!(
-            "无法启动 {}：{err}（可设置 WENCODE_WEBVIEW_HOST 指定路径）",
-            program.display()
+            "无法启动 Node 扩展宿主（{}）：{err}",
+            node.to_string_lossy()
         )
     })?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "无法获取扩展宿主 stdin".to_string())?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法获取扩展宿主 stdout".to_string())?;
-    let stderr = child.stderr.take();
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("扩展宿主标准输入管道不可用".to_string());
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("扩展宿主标准输出管道不可用".to_string());
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("扩展宿主标准错误管道不可用".to_string());
+    };
 
-    let (tx, rx) = mpsc::channel::<HostEvent>();
+    let (tx, rx) = mpsc::channel::<ExtensionEvent>();
+    let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
 
     let tx_out = tx.clone();
     let ctx_out = ctx.clone();
-    thread::Builder::new()
-        .name("wencode-host-stdout".to_string())
+    let out_thread = thread::Builder::new()
+        .name("wencode-extension-stdout".to_string())
         .spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match stdout.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        let _ = tx_out.send(ExtensionEvent::Eof);
+                        ctx_out.request_repaint();
+                        break;
+                    }
                     Ok(n) => {
-                        if tx_out.send(HostEvent::Output(buf[..n].to_vec())).is_err() {
+                        if tx_out
+                            .send(ExtensionEvent::Output(buf[..n].to_vec()))
+                            .is_err()
+                        {
                             break;
                         }
                         ctx_out.request_repaint();
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err) => {
-                        let _ = tx_out.send(HostEvent::Error(format!(
+                        let _ = tx_out.send(ExtensionEvent::Error(format!(
                             "读取扩展宿主输出失败：{err}"
                         )));
                         ctx_out.request_repaint();
@@ -1086,49 +1156,71 @@ fn spawn_webview_host(ctx: egui::Context) -> Result<HostRuntime, String> {
                     }
                 }
             }
-        })
-        .map_err(|err| format!("无法创建扩展宿主读取线程：{err}"))?;
-
-    if let Some(mut stderr) = stderr {
-        let ctx_err = ctx.clone();
-        let _ = thread::Builder::new()
-            .name("wencode-host-stderr".to_string())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stderr.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            // stderr 主要是 tracing 日志；持续排空以避免管道阻塞。
-                            ctx_err.request_repaint();
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-            });
+        });
+    if let Err(err) = out_thread {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("无法创建扩展宿主输出线程：{err}"));
     }
 
-    let tx_wait = tx;
-    let ctx_wait = ctx;
-    thread::Builder::new()
-        .name("wencode-host-wait".to_string())
+    let tx_err = tx.clone();
+    let ctx_err = ctx.clone();
+    let err_thread = thread::Builder::new()
+        .name("wencode-extension-stderr".to_string())
         .spawn(move || {
-            match child.wait() {
-                Ok(status) => {
-                    let _ = tx_wait.send(HostEvent::Exited(status.code()));
-                }
-                Err(err) => {
-                    let _ = tx_wait.send(HostEvent::Error(format!(
-                        "等待扩展宿主进程失败：{err}"
-                    )));
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx_err
+                            .send(ExtensionEvent::Stderr(buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        ctx_err.request_repaint();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
-            ctx_wait.request_repaint();
-        })
-        .map_err(|err| format!("无法创建扩展宿主等待线程：{err}"))?;
+        });
+    if let Err(err) = err_thread {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("无法创建扩展宿主错误输出线程：{err}"));
+    }
 
-    Ok(HostRuntime { stdin, rx })
+    let tx_writer = tx.clone();
+    let ctx_writer = ctx.clone();
+    let writer_thread = thread::Builder::new()
+        .name("wencode-extension-stdin".to_string())
+        .spawn(move || {
+            let mut stdin = stdin;
+            for frame in stdin_rx {
+                if let Err(err) = stdin.write_all(&frame).and_then(|_| stdin.flush()) {
+                    let _ = tx_writer.send(ExtensionEvent::Error(format!(
+                        "写入扩展宿主标准输入失败：{err}"
+                    )));
+                    ctx_writer.request_repaint();
+                    break;
+                }
+            }
+            // 发送端全部释放或写入失败后关闭管道，让 Node 进程感知 EOF 并退出。
+        });
+    if let Err(err) = writer_thread {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("无法创建扩展宿主输入线程：{err}"));
+    }
+    drop(tx);
+    Ok(ExtensionRuntime {
+        child,
+        stdin_tx,
+        rx,
+        stdout_closed: false,
+    })
 }
 
 fn edge_resize_dir(pos: Pos2, rect: egui::Rect, margin: f32) -> Option<ResizeDirection> {

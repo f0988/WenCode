@@ -113,6 +113,7 @@ class RpcConnection {
             }),
           );
         }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
       }
       this._pending.set(String(id), { resolve, reject, method, timer });
       try {

@@ -9,12 +9,13 @@ use eframe::egui::{
 };
 
 use wencode_ide_core::app::{
-    ConfirmState, DragState, EditorGeometry, EditorTab, FindFocus, Hit, IdeApp, PaletteMode,
-    PaletteState, PanelTab, SidebarView, StatusItem, TerminalMenuAction, TitleAction,
-    WelcomeAction, WindowControl,
+    ConfirmState, DragState, EditorGeometry, EditorTab, ExplorerMenuAction, ExplorerPromptKind,
+    FindFocus, Hit, IdeApp, PaletteMode, PaletteState, PanelTab, SearchField, SidebarView,
+    StatusItem, TerminalMenuAction, TitleAction, WelcomeAction, WindowControl,
 };
 use wencode_ide_core::commands::{menus, MenuEntry};
 use wencode_ide_core::document::prefix_units;
+use wencode_ide_core::extensions::{ExtensionHostStatus, ExtensionInfo, ExtensionStatus};
 use wencode_ide_core::layout::*;
 use wencode_ide_core::terminal::{resolve_colors, TerminalStatus};
 use wencode_ide_core::theme::*;
@@ -248,6 +249,15 @@ pub fn draw(painter: &Painter, app: &IdeApp, maximized: bool) {
     if let Some(rect) = app.terminal_menu_rect() {
         draw_terminal_menu(painter, app, rect, terminal_menu_t);
     }
+    if let Some(rect) = app.explorer_menu_rect() {
+        draw_explorer_menu(painter, app, rect);
+    }
+    if let Some(prompt) = &app.explorer_prompt {
+        draw_explorer_prompt(painter, app, prompt);
+    }
+    if app.explorer_delete.is_some() {
+        draw_explorer_delete(painter, app);
+    }
     // 窗口外框
     painter.rect_stroke(
         er(Rect::new(0.5, 0.5, app.width - 1.0, app.height - 1.0)),
@@ -307,99 +317,27 @@ fn draw_title_bar(painter: &Painter, app: &IdeApp, maximized: bool) {
     }
 
     // 窗口控制按钮
-    if cfg!(target_os = "macos") {
-        let any_hover = hover_t(painter, app, &Hit::WindowControl(WindowControl::Close)) > 0.001
-            || hover_t(painter, app, &Hit::WindowControl(WindowControl::Minimize)) > 0.001
-            || hover_t(painter, app, &Hit::WindowControl(WindowControl::Maximize)) > 0.001;
-        for (rect, control) in [
-            (close, WindowControl::Close),
-            (min, WindowControl::Minimize),
-            (max, WindowControl::Maximize),
-        ] {
-            let t = hover_t(painter, app, &Hit::WindowControl(control));
-            draw_macos_window_control(painter, rect, control, maximized, t, any_hover);
+    for (rect, control) in [
+        (min, WindowControl::Minimize),
+        (max, WindowControl::Maximize),
+        (close, WindowControl::Close),
+    ] {
+        let t = hover_t(painter, app, &Hit::WindowControl(control));
+        let is_close = control == WindowControl::Close;
+        if t > 0.001 {
+            fill_t(
+                painter,
+                rect,
+                if is_close { CLOSE_HOVER_BG } else { TITLE_BAR_HOVER },
+                t,
+            );
         }
-    } else {
-        for (rect, control) in [
-            (min, WindowControl::Minimize),
-            (max, WindowControl::Maximize),
-            (close, WindowControl::Close),
-        ] {
-            let t = hover_t(painter, app, &Hit::WindowControl(control));
-            let is_close = control == WindowControl::Close;
-            if t > 0.001 {
-                fill_t(
-                    painter,
-                    rect,
-                    if is_close { CLOSE_HOVER_BG } else { TITLE_BAR_HOVER },
-                    t,
-                );
-            }
-            let fg = if is_close {
-                mix_color(TITLE_BAR_FG, CLOSE_HOVER_FG, t)
-            } else {
-                TITLE_BAR_FG
-            };
-            draw_window_control(painter, rect, control, maximized, fg);
-        }
-    }
-}
-
-/// macOS 交通灯窗口控制按钮（左侧彩色圆点）。
-fn draw_macos_window_control(
-    painter: &Painter,
-    rect: Rect,
-    control: WindowControl,
-    maximized: bool,
-    hover: f32,
-    group_hover: bool,
-) {
-    let c = Pos2::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-    let (base, border) = match control {
-        WindowControl::Close => (egui::Color32::from_rgb(0xFF, 0x5F, 0x57), egui::Color32::from_rgb(0xE0, 0x44, 0x3E)),
-        WindowControl::Minimize => (egui::Color32::from_rgb(0xFE, 0xBC, 0x2E), egui::Color32::from_rgb(0xD8, 0x9E, 0x24)),
-        WindowControl::Maximize => (egui::Color32::from_rgb(0x28, 0xC8, 0x40), egui::Color32::from_rgb(0x1A, 0xAB, 0x29)),
-    };
-    // 按下/悬停时略微加深
-    let fill = if hover > 0.001 {
-        egui::Color32::from_rgb(
-            (base.r() as f32 * 0.82) as u8,
-            (base.g() as f32 * 0.82) as u8,
-            (base.b() as f32 * 0.82) as u8,
-        )
-    } else {
-        base
-    };
-    painter.circle_filled(c, 6.0, fill);
-    painter.circle_stroke(c, 6.0, Stroke::new(0.5, border));
-
-    // macOS 风格：鼠标进入任一交通灯时显示符号
-    if group_hover {
-        let glyph = egui::Color32::from_rgba_unmultiplied(60, 30, 20, 180);
-        let stroke = Stroke::new(1.0, glyph);
-        match control {
-            WindowControl::Close => {
-                painter.line_segment([pos(c.x - 2.5, c.y - 2.5), pos(c.x + 2.5, c.y + 2.5)], stroke);
-                painter.line_segment([pos(c.x + 2.5, c.y - 2.5), pos(c.x - 2.5, c.y + 2.5)], stroke);
-            }
-            WindowControl::Minimize => {
-                painter.line_segment([pos(c.x - 3.0, c.y), pos(c.x + 3.0, c.y)], stroke);
-            }
-            WindowControl::Maximize => {
-                if maximized {
-                    // 还原：两个小三角感的简化为双对角
-                    painter.line_segment([pos(c.x - 2.5, c.y - 0.5), pos(c.x - 0.5, c.y - 2.5)], stroke);
-                    painter.line_segment([pos(c.x + 0.5, c.y + 2.5), pos(c.x + 2.5, c.y + 0.5)], stroke);
-                } else {
-                    // 放大：斜向双箭头简化为对角线
-                    painter.line_segment([pos(c.x - 2.0, c.y + 2.0), pos(c.x + 2.0, c.y - 2.0)], stroke);
-                    painter.line_segment([pos(c.x - 2.5, c.y - 1.0), pos(c.x - 2.5, c.y - 2.5)], stroke);
-                    painter.line_segment([pos(c.x - 2.5, c.y - 2.5), pos(c.x - 1.0, c.y - 2.5)], stroke);
-                    painter.line_segment([pos(c.x + 2.5, c.y + 1.0), pos(c.x + 2.5, c.y + 2.5)], stroke);
-                    painter.line_segment([pos(c.x + 2.5, c.y + 2.5), pos(c.x + 1.0, c.y + 2.5)], stroke);
-                }
-            }
-        }
+        let fg = if is_close {
+            mix_color(TITLE_BAR_FG, CLOSE_HOVER_FG, t)
+        } else {
+            TITLE_BAR_FG
+        };
+        draw_window_control(painter, rect, control, maximized, fg);
     }
 }
 
@@ -508,13 +446,18 @@ fn draw_sidebar(painter: &Painter, app: &IdeApp, sidebar: Rect) {
         col(SIDEBAR_HEADER_FG),
     );
     let more = Rect::new(header.right() - 28.0, header.y + 6.0, 22.0, 22.0);
-    let more_t = hover_t(painter, app, &Hit::ExplorerAction);
+    let (header_action, header_icon) = if app.sidebar_view == SidebarView::Extensions {
+        (Hit::ExtensionRefresh, IconKind::Refresh)
+    } else {
+        (Hit::ExplorerAction, IconKind::More)
+    };
+    let more_t = hover_t(painter, app, &header_action);
     fill_r_t(painter, more, 4, SECTION_HOVER, more_t);
     icons::draw(
         painter,
-        IconKind::More,
+        header_icon,
         icon_rect(more, 16.0),
-        col(SIDEBAR_HEADER_FG),
+        col(mix_color(SIDEBAR_HEADER_FG, BUTTON_FG, more_t)),
         col(SIDEBAR_BG),
     );
 
@@ -819,49 +762,99 @@ fn draw_scrollbar_track(
     );
 }
 
-fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
-    let input = search_input_rect(sidebar);
-    fill_r(painter, input, 2, INPUT_BG);
-    let focus_t = active_t(painter, "search-input-focus", app.search.focused, 0.12);
+fn draw_search_field(
+    painter: &Painter,
+    app: &IdeApp,
+    rect: Rect,
+    hit: &Hit,
+    text: &str,
+    placeholder: &str,
+    focused: bool,
+) {
+    fill_r(painter, rect, 2, INPUT_BG);
+    let focus_t = active_t(
+        painter,
+        &format!("search-focus-{hit:?}"),
+        focused,
+        0.12,
+    );
     stroke_r(
         painter,
-        input,
+        rect,
         2,
         mix_color(INPUT_BORDER, INPUT_FOCUS_BORDER, focus_t),
         1.0,
     );
-    let cy = input.y + input.h / 2.0;
-    let text_x = input.x + 10.0;
-    let has_query = !app.search.query.is_empty();
-    let text_right = if has_query { input.right() - 28.0 } else { input.right() - 8.0 };
-    if !has_query {
-        painter.text(
+    let cy = rect.y + rect.h / 2.0;
+    let text_x = rect.x + 8.0;
+    let clip = painter.with_clip_rect(er(Rect::new(
+        rect.x + 4.0,
+        rect.y + 2.0,
+        rect.w - 8.0,
+        rect.h - 4.0,
+    )));
+    if text.is_empty() {
+        clip.text(
             pos(text_x, cy),
             Align2::LEFT_CENTER,
-            "搜索",
-            font_ui(13.0),
+            placeholder,
+            font_ui(11.5),
             col(INPUT_PLACEHOLDER),
         );
     } else {
-        let clip = painter.with_clip_rect(er(Rect::new(
-            input.x + 6.0,
-            input.y + 2.0,
-            (text_right - input.x - 6.0).max(0.0),
-            input.h - 4.0,
-        )));
-        let galley = clip.layout_no_wrap(app.search.query.clone(), font_ui(13.0), col(INPUT_FG));
+        let galley = clip.layout_no_wrap(text.to_string(), font_ui(11.5), col(INPUT_FG));
         let w = galley.size().x;
         let gh = galley.size().y;
         clip.galley(pos(text_x, cy - gh / 2.0), galley, col(INPUT_FG));
-        let caret = caret_alpha(painter, "search", app.search.focused && app.blink_on);
+        let caret = caret_alpha(painter, hit, focused && app.blink_on);
         if caret > 0.001 {
             fill_t(
                 &clip,
-                Rect::new(text_x + w + 1.0, cy - 8.0, 1.5, 16.0),
+                Rect::new(text_x + w + 1.0, cy - 7.0, 1.5, 14.0),
                 INPUT_FG,
                 caret,
             );
         }
+    }
+}
+
+fn draw_search_toggle(
+    painter: &Painter,
+    app: &IdeApp,
+    rect: Rect,
+    hit: &Hit,
+    label: &str,
+    active: bool,
+    id: &str,
+) {
+    let t = hover_t(painter, app, hit);
+    let on = active_t(painter, id, active, 0.12);
+    fill_r_t(painter, rect, 2, LIST_FOCUSED, on);
+    fill_r_t(painter, rect, 2, LIST_HOVER, t * (1.0 - on));
+    stroke_r_t(painter, rect, 2, INPUT_FOCUS_BORDER, 1.0, on);
+    painter.text(
+        pos(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
+        Align2::CENTER_CENTER,
+        label,
+        font_bold(11.0),
+        col(mix_color(SIDEBAR_FG, BUTTON_FG, on)),
+    );
+}
+
+fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
+    let input = search_input_rect(sidebar);
+    let has_query = !app.search.query.is_empty();
+    let query_focused = app.search.focused && app.search.focus_field == SearchField::Query;
+    draw_search_field(
+        painter,
+        app,
+        input,
+        &Hit::SearchInput,
+        &app.search.query,
+        "搜索",
+        query_focused,
+    );
+    if has_query {
         let clear = search_clear_rect(sidebar);
         let clear_hover = hover_t(painter, app, &Hit::SearchClear);
         fill_r_t(painter, clear, 4, SECTION_HOVER, clear_hover);
@@ -874,22 +867,61 @@ fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
         );
     }
 
-    // 区分大小写切换按钮 + 结果统计
-    let toggle = search_case_toggle_rect(sidebar);
-    let toggle_hover = hover_t(painter, app, &Hit::SearchCaseToggle);
-    let case_on = active_t(painter, "search-case", app.search.case_sensitive, 0.12);
-    fill_r_t(painter, toggle, 2, LIST_FOCUSED, case_on);
-    fill_r_t(painter, toggle, 2, LIST_HOVER, toggle_hover * (1.0 - case_on));
-    stroke_r_t(painter, toggle, 2, INPUT_FOCUS_BORDER, 1.0, case_on);
-    painter.text(
-        pos(toggle.x + toggle.w / 2.0, toggle.y + toggle.h / 2.0),
-        Align2::CENTER_CENTER,
+    draw_search_toggle(
+        painter,
+        app,
+        search_case_toggle_rect(sidebar),
+        &Hit::SearchCaseToggle,
         "Aa",
-        font_bold(11.0),
-        col(mix_color(SIDEBAR_FG, BUTTON_FG, case_on)),
+        app.search.case_sensitive,
+        "search-case",
     );
-    let summary = if !has_query {
-        "输入以在工作区中搜索".to_string()
+    draw_search_toggle(
+        painter,
+        app,
+        search_whole_word_toggle_rect(sidebar),
+        &Hit::SearchWholeWordToggle,
+        "ab",
+        app.search.whole_word,
+        "search-word",
+    );
+    draw_search_toggle(
+        painter,
+        app,
+        search_regex_toggle_rect(sidebar),
+        &Hit::SearchRegexToggle,
+        ".*",
+        app.search.regex,
+        "search-regex",
+    );
+
+    let include = search_include_input_rect(sidebar);
+    let exclude = search_exclude_input_rect(sidebar);
+    draw_search_field(
+        painter,
+        app,
+        include,
+        &Hit::SearchIncludeInput,
+        &app.search.include,
+        "包含：src/**, *.rs",
+        app.search.focused && app.search.focus_field == SearchField::Include,
+    );
+    draw_search_field(
+        painter,
+        app,
+        exclude,
+        &Hit::SearchExcludeInput,
+        &app.search.exclude,
+        "排除：target/**",
+        app.search.focused && app.search.focus_field == SearchField::Exclude,
+    );
+
+    let summary = if let Some(err) = &app.search.error {
+        format!("搜索错误：{err}")
+    } else if !has_query {
+        "输入以在工作区中搜索；Tab 切换过滤条件".to_string()
+    } else if app.search.pending {
+        "正在搜索…".to_string()
     } else if app.search.searched {
         format!(
             "{} 个结果位于 {} 个文件中{}",
@@ -901,34 +933,42 @@ fn draw_search(painter: &Painter, app: &IdeApp, sidebar: Rect) {
         String::new()
     };
     if !summary.is_empty() {
-        let sx = toggle.right() + 8.0;
+        let sy = include.bottom() + 10.0;
         let clip = painter.with_clip_rect(er(Rect::new(
-            sx,
-            toggle.y,
-            (sidebar.right() - 8.0 - sx).max(0.0),
-            toggle.h,
+            sidebar.x + 8.0,
+            sy,
+            (sidebar.w - 16.0).max(0.0),
+            18.0,
         )));
         clip.text(
-            pos(sx, toggle.y + toggle.h / 2.0),
+            pos(sidebar.x + 10.0, sy + 9.0),
             Align2::LEFT_CENTER,
             summary,
             font_ui(11.0),
-            col(TEXT_MUTED),
+            col(if app.search.error.is_some() {
+                rgb(0xF4, 0x87, 0x71)
+            } else {
+                TEXT_MUTED
+            }),
         );
     }
 
     let rows_top = input.bottom() + SEARCH_RESULTS_OFFSET;
-    if app.search.searched && app.search.groups.is_empty() && has_query {
+    if has_query && !app.search.pending && app.search.searched && app.search.groups.is_empty() {
         painter.text(
             pos(sidebar.x + 16.0, rows_top + 12.0),
             Align2::LEFT_CENTER,
-            "未找到结果",
+            if app.search.error.is_some() {
+                "请检查搜索表达式"
+            } else {
+                "未找到结果"
+            },
             font_ui(13.0),
             col(TEXT_MUTED),
         );
         return;
     }
-    if !has_query || !app.search.searched {
+    if !has_query || !app.search.searched || app.search.pending {
         return;
     }
 
@@ -1216,201 +1256,335 @@ fn draw_run_debug(painter: &Painter, _app: &IdeApp, sidebar: Rect) {
 }
 
 fn draw_extensions(painter: &Painter, app: &IdeApp, sidebar: Rect) {
-    let builtins = [
-        ("Rust 语言基础", "内置 · 语法高亮由 syntect 提供", "R", rgb(0xDE, 0xA5, 0x84)),
-        ("中文语言包", "内置 · 界面文案与输入法支持", "中", rgb(0x4E, 0xC9, 0xB0)),
-        ("Webview 兼容层", "内置 · 与 webview-* 子系统对接", "W", rgb(0x37, 0x94, 0xFF)),
-    ];
-    let clip = painter.with_clip_rect(er(sidebar));
-    let mut y = sidebar.y + SIDEBAR_HEADER_HEIGHT + 10.0;
-
-    // 宿主连接状态（真实反映 IDE ⇄ webview-host 桥接）。
-    let (status_text, status_color) = if app.host_is_connected() {
-        ("扩展宿主：已连接", rgb(0x3F, 0xB9, 0x50))
-    } else if app.host_pending() > 0 {
-        ("扩展宿主：连接中…", rgb(0xCC, 0xA7, 0x00))
-    } else {
-        ("扩展宿主：未连接（打开扩展视图时自动启动）", TEXT_MUTED)
-    };
-    let status_rect = Rect::new(sidebar.x + 14.0, y, (sidebar.w - 28.0).max(0.0), 20.0);
-    clip.with_clip_rect(er(status_rect)).text(
-        pos(status_rect.x, status_rect.y + 10.0),
-        Align2::LEFT_CENTER,
-        status_text,
-        font_ui(12.0),
-        col(status_color),
-    );
-    y += 24.0;
-    if let Some(cap) = app.host_capabilities() {
-        let cap_rect = Rect::new(sidebar.x + 14.0, y, (sidebar.w - 28.0).max(0.0), 18.0);
-        clip.with_clip_rect(er(cap_rect)).text(
-            pos(cap_rect.x, cap_rect.y + 9.0),
-            Align2::LEFT_CENTER,
-            format!("能力：{cap}"),
-            font_ui(11.0),
-            col(TEXT_MUTED),
+    let state = &app.extensions;
+    // 扩展宿主 / 清单尚未就绪时给出可操作的状态，而不是假造内置扩展卡片。
+    if let Some(error) = state.error.as_deref() {
+        let title = if state.status == ExtensionHostStatus::Failed {
+            "扩展宿主不可用"
+        } else {
+            "扩展列表加载失败"
+        };
+        draw_extensions_notice(
+            painter,
+            sidebar,
+            title,
+            &format!("{error}\n\n点击右上角的刷新按钮重试。"),
+            TOAST_ERROR,
+            SIDEBAR_FG,
         );
-        y += 22.0;
+        return;
     }
-
-    // 已安装扩展（从本地目录扫描）。
-    let sep_y = y + 4.0;
-    clip.line_segment(
-        [pos(sidebar.x + 12.0, sep_y), pos(sidebar.right() - 12.0, sep_y)],
-        Stroke::new(1.0, col(rgb(0x3A, 0x3A, 0x3A))),
-    );
-    y = sep_y + 12.0;
-    let installed_title = format!("已安装扩展（{}）", app.extensions.installed.len());
-    clip.text(
-        pos(sidebar.x + 14.0, y),
-        Align2::LEFT_CENTER,
-        installed_title,
-        font_bold(12.0),
-        col(SIDEBAR_FG),
-    );
-    y += 18.0;
-
-    if app.extensions.installed.is_empty() {
-        let hint = "未发现本地扩展。将扩展放入 ~/.wencode/extensions/<name>/package.json 或 <工作区>/.wencode/extensions/ 后执行“扩展: 刷新已安装扩展”。";
-        let hint_rect = Rect::new(sidebar.x + 14.0, y, (sidebar.w - 28.0).max(0.0), 54.0);
-        // 手工换行显示（简单按宽度截断为两行）
-        let lines = wrap_hint(hint, ((sidebar.w - 28.0) / 6.5).max(8.0) as usize, 3);
-        let mut ly = hint_rect.y + 8.0;
-        for line in lines {
-            clip.with_clip_rect(er(hint_rect)).text(
-                pos(hint_rect.x, ly),
-                Align2::LEFT_CENTER,
-                line,
-                font_ui(11.5),
-                col(TEXT_MUTED),
-            );
-            ly += 16.0;
-        }
-        y += 58.0;
-    } else {
-        for ext in &app.extensions.installed {
-            let icon = Rect::new(sidebar.x + 14.0, y + 8.0, 36.0, 36.0);
-            fill_r(&clip, icon, 2, ICON_TILE_BG);
-            let glyph = ext
-                .manifest
-                .display_name
-                .chars()
-                .next()
-                .unwrap_or('E')
-                .to_string();
-            clip.text(
-                pos(icon.x + icon.w / 2.0, icon.y + icon.h / 2.0),
-                Align2::CENTER_CENTER,
-                glyph,
-                font_bold(15.0),
-                col(rgb(0x4E, 0xC9, 0xB0)),
-            );
-            let text_clip = clip.with_clip_rect(er(Rect::new(
-                icon.right() + 10.0,
-                y + 4.0,
-                (sidebar.right() - 12.0 - (icon.right() + 10.0)).max(0.0),
-                44.0,
-            )));
-            let title = format!("{}  {}", ext.manifest.display_name, ext.manifest.version);
-            let desc = if ext.manifest.description.is_empty() {
-                ext.manifest.id()
-            } else {
-                ext.manifest.description.clone()
-            };
-            text_clip.text(
-                pos(icon.right() + 10.0, y + 14.0),
-                Align2::LEFT_CENTER,
-                title,
-                font_bold(13.0),
-                col(SIDEBAR_FG),
-            );
-            text_clip.text(
-                pos(icon.right() + 10.0, y + 32.0),
-                Align2::LEFT_CENTER,
-                desc,
-                font_ui(12.0),
-                col(TEXT_MUTED),
-            );
-            y += 58.0;
-            if y > sidebar.bottom() - 80.0 {
-                break;
+    match state.status {
+        ExtensionHostStatus::Stopped => draw_extensions_notice(
+            painter,
+            sidebar,
+            "扩展宿主尚未启动",
+            "点击右上角的刷新按钮启动扩展宿主。",
+            EDITOR_FG,
+            TEXT_MUTED,
+        ),
+        ExtensionHostStatus::Starting => draw_extensions_notice(
+            painter,
+            sidebar,
+            "正在启动扩展宿主…",
+            "正在通过 Node 加载工作区、内置和用户扩展。",
+            EDITOR_FG,
+            TEXT_MUTED,
+        ),
+        ExtensionHostStatus::Failed => draw_extensions_notice(
+            painter,
+            sidebar,
+            "扩展宿主不可用",
+            "扩展宿主意外停止。点击右上角的刷新按钮重试。",
+            TOAST_ERROR,
+            SIDEBAR_FG,
+        ),
+        ExtensionHostStatus::Running if !state.loaded => draw_extensions_notice(
+            painter,
+            sidebar,
+            "正在读取扩展…",
+            "等待扩展宿主返回扩展清单和命令贡献。",
+            EDITOR_FG,
+            TEXT_MUTED,
+        ),
+        ExtensionHostStatus::Running if state.extensions.is_empty() => draw_extensions_notice(
+            painter,
+            sidebar,
+            "未发现扩展",
+            "把扩展放到工作区的 .wencode/extensions 或用户目录 ~/.wencode/extensions 后，点击右上角刷新。",
+            EDITOR_FG,
+            TEXT_MUTED,
+        ),
+        ExtensionHostStatus::Running => {
+            let clip = painter.with_clip_rect(er(sidebar));
+            for card in extension_sidebar_cards(sidebar, &state.extensions) {
+                let Some(info) = state.extensions.get(card.extension) else {
+                    continue;
+                };
+                draw_extension_card(&clip, app, info, &card);
             }
         }
     }
+}
 
-    // 内置组件
-    let sep_y = y + 4.0;
-    clip.line_segment(
-        [pos(sidebar.x + 12.0, sep_y), pos(sidebar.right() - 12.0, sep_y)],
-        Stroke::new(1.0, col(rgb(0x3A, 0x3A, 0x3A))),
+fn draw_extensions_notice(
+    painter: &Painter,
+    sidebar: Rect,
+    title: &str,
+    detail: &str,
+    accent: u32,
+    detail_color: u32,
+) {
+    let x = sidebar.x + 16.0;
+    let width = (sidebar.w - 32.0).max(0.0);
+    let y = sidebar.y + SIDEBAR_HEADER_HEIGHT + 18.0;
+    let tile = Rect::new(x, y, 30.0, 30.0);
+    fill_r(painter, tile, 5, ICON_TILE_BG);
+    icons::draw(
+        painter,
+        IconKind::Extensions,
+        icon_rect(tile, 17.0),
+        col(accent),
+        col(ICON_TILE_BG),
     );
-    y = sep_y + 12.0;
-    clip.text(
-        pos(sidebar.x + 14.0, y),
-        Align2::LEFT_CENTER,
-        "内置组件",
-        font_bold(12.0),
+    let title_y = y + 48.0;
+    painter.text(
+        pos(x, title_y),
+        Align2::LEFT_TOP,
+        title,
+        font_bold(13.0),
         col(SIDEBAR_FG),
     );
-    y += 18.0;
-    for (name, desc, glyph, color) in builtins {
-        let icon = Rect::new(sidebar.x + 14.0, y + 8.0, 36.0, 36.0);
-        fill_r(&clip, icon, 2, ICON_TILE_BG);
-        clip.text(
-            pos(icon.x + icon.w / 2.0, icon.y + icon.h / 2.0),
-            Align2::CENTER_CENTER,
-            glyph,
-            font_bold(15.0),
-            col(color),
+    let detail_y = title_y + 26.0;
+    if detail_y + 12.0 < sidebar.bottom() {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = width;
+        job.append(
+            detail,
+            0.0,
+            TextFormat {
+                font_id: font_ui(12.0),
+                color: col(detail_color),
+                ..Default::default()
+            },
         );
-        let text_clip = clip.with_clip_rect(er(Rect::new(
-            icon.right() + 10.0,
-            y + 4.0,
-            (sidebar.right() - 12.0 - (icon.right() + 10.0)).max(0.0),
-            44.0,
+        let galley = painter.layout_job(job);
+        let clip = painter.with_clip_rect(er(Rect::new(
+            sidebar.x,
+            detail_y - 2.0,
+            sidebar.w,
+            (sidebar.bottom() - detail_y).max(0.0),
         )));
-        text_clip.text(
-            pos(icon.right() + 10.0, y + 14.0),
+        clip.galley(pos(x, detail_y), galley, col(detail_color));
+    }
+}
+
+fn extension_status_color(status: ExtensionStatus) -> u32 {
+    match status {
+        ExtensionStatus::Inactive => TEXT_MUTED,
+        ExtensionStatus::Activating => ACCENT,
+        ExtensionStatus::Active => rgb(0x89, 0xD1, 0x85),
+        ExtensionStatus::Failed => TOAST_ERROR,
+    }
+}
+
+fn draw_extension_card(
+    painter: &Painter,
+    app: &IdeApp,
+    info: &ExtensionInfo,
+    card: &ExtensionCardLayout,
+) {
+    let card_bg = mix_color(SIDEBAR_BG, ICON_TILE_BG, 0.38);
+    let card_edge = match info.status {
+        ExtensionStatus::Failed => mix_color(SIDEBAR_BORDER, TOAST_ERROR, 0.45),
+        ExtensionStatus::Active => {
+            mix_color(SIDEBAR_BORDER, rgb(0x89, 0xD1, 0x85), 0.30)
+        }
+        _ => SIDEBAR_BORDER,
+    };
+    fill_r(painter, card.rect, 6, card_bg);
+    stroke_r(painter, card.rect, 6, card_edge, 1.0);
+
+    let header_top = card.rect.y + EXTENSION_CARD_PADDING;
+    let tile = Rect::new(
+        card.rect.x + EXTENSION_CARD_PADDING,
+        header_top + 6.0,
+        32.0,
+        32.0,
+    );
+    fill_r(painter, tile, 5, ICON_TILE_BG);
+    let accent = if info.status == ExtensionStatus::Failed {
+        TOAST_ERROR
+    } else {
+        rgb(0x6C, 0xB6, 0xF5)
+    };
+    icons::draw(
+        painter,
+        IconKind::Extensions,
+        icon_rect(tile, 18.0),
+        col(accent),
+        col(ICON_TILE_BG),
+    );
+
+    let text_x = card.rect.x + EXTENSION_CARD_PADDING + 32.0 + 10.0;
+    let text_right = card
+        .activate
+        .map(|button| button.x - 6.0)
+        .unwrap_or(card.rect.right() - EXTENSION_CARD_PADDING);
+    let header_text = Rect::new(
+        text_x,
+        header_top,
+        (text_right - text_x).max(0.0),
+        EXTENSION_HEADER_HEIGHT,
+    );
+    let header_clip = painter.with_clip_rect(er(header_text));
+    header_clip.text(
+        pos(text_x, header_top + 11.0),
+        Align2::LEFT_CENTER,
+        info.display_name(),
+        font_bold(13.0),
+        col(SIDEBAR_FG),
+    );
+    let version = info.version.trim().trim_start_matches('v');
+    let meta = if version.is_empty() {
+        info.status.label().to_string()
+    } else {
+        format!("v{version} · {}", info.status.label())
+    };
+    header_clip.text(
+        pos(text_x, header_top + 29.0),
+        Align2::LEFT_CENTER,
+        meta,
+        font_ui(11.0),
+        col(extension_status_color(info.status)),
+    );
+
+    if let Some(button) = card.activate {
+        let hit = Hit::ExtensionActivate {
+            extension_id: info.id.clone(),
+        };
+        let t = hover_t(painter, app, &hit);
+        let button_bg = mix_color(BUTTON_SECONDARY_BG, BUTTON_SECONDARY_HOVER, t);
+        fill_r(painter, button, 4, button_bg);
+        stroke_r(
+            painter,
+            button,
+            4,
+            mix_color(SIDEBAR_BORDER, BUTTON_BG, t),
+            1.0,
+        );
+        let label = if info.status == ExtensionStatus::Failed {
+            "重试"
+        } else {
+            "激活"
+        };
+        painter.with_clip_rect(er(button)).text(
+            pos(button.x + button.w / 2.0, button.y + button.h / 2.0),
+            Align2::CENTER_CENTER,
+            label,
+            font_bold(11.0),
+            col(BUTTON_FG),
+        );
+    }
+
+    let text_x = card.rect.x + EXTENSION_CARD_PADDING;
+    let text_w = (card.rect.w - EXTENSION_CARD_PADDING * 2.0).max(0.0);
+    let mut cursor = header_top + EXTENSION_HEADER_HEIGHT;
+    let description = info.description.trim();
+    if !description.is_empty() {
+        let line = painter.with_clip_rect(er(Rect::new(
+            text_x,
+            cursor,
+            text_w,
+            EXTENSION_TEXT_LINE_HEIGHT,
+        )));
+        line.text(
+            pos(text_x, cursor + EXTENSION_TEXT_LINE_HEIGHT / 2.0),
             Align2::LEFT_CENTER,
-            name,
-            font_bold(13.0),
+            description,
+            font_ui(12.0),
             col(SIDEBAR_FG),
         );
-        text_clip.text(
-            pos(icon.right() + 10.0, y + 32.0),
+        cursor += EXTENSION_TEXT_LINE_HEIGHT;
+    }
+    let error = info
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|message| !message.is_empty());
+    if let Some(error) = error {
+        let line = painter.with_clip_rect(er(Rect::new(
+            text_x,
+            cursor,
+            text_w,
+            EXTENSION_TEXT_LINE_HEIGHT,
+        )));
+        line.text(
+            pos(text_x, cursor + EXTENSION_TEXT_LINE_HEIGHT / 2.0),
             Align2::LEFT_CENTER,
-            desc,
+            error,
             font_ui(12.0),
+            col(TOAST_ERROR),
+        );
+        cursor += EXTENSION_TEXT_LINE_HEIGHT;
+    }
+    if !description.is_empty() || error.is_some() {
+        cursor += 4.0;
+    }
+
+    if !info.commands.is_empty() {
+        painter.text(
+            pos(text_x, cursor + EXTENSION_COMMANDS_LABEL_HEIGHT / 2.0),
+            Align2::LEFT_CENTER,
+            "命令",
+            font_bold(11.0),
             col(TEXT_MUTED),
         );
-        y += 58.0;
-        if y > sidebar.bottom() - 20.0 {
-            break;
+        cursor += EXTENSION_COMMANDS_LABEL_HEIGHT;
+        for (index, command) in info.commands.iter().enumerate() {
+            let Some(row) = card.commands.get(index) else {
+                break;
+            };
+            let hit = Hit::ExtensionCommand {
+                extension_id: info.id.clone(),
+                command: command.command.clone(),
+            };
+            let t = hover_t(painter, app, &hit);
+            let row_bg = mix_color(card_bg, LIST_HOVER, t);
+            fill_r(painter, *row, 4, row_bg);
+            stroke_r_t(
+                painter,
+                *row,
+                4,
+                PALETTE_SELECTION_BORDER,
+                1.0,
+                t,
+            );
+            let label_clip = painter.with_clip_rect(er(Rect::new(
+                row.x + 8.0,
+                row.y,
+                (row.w - 8.0 - 24.0).max(0.0),
+                row.h,
+            )));
+            label_clip.text(
+                pos(row.x + 8.0, row.y + row.h / 2.0),
+                Align2::LEFT_CENTER,
+                command.palette_label(),
+                font_ui(12.0),
+                col(mix_color(SIDEBAR_FG, BUTTON_FG, t)),
+            );
+            icons::draw(
+                painter,
+                IconKind::Play,
+                Rect::new(row.right() - 22.0, row.y + (row.h - 14.0) / 2.0, 14.0, 14.0),
+                col(mix_color(TEXT_MUTED, ACCENT, t)),
+                col(row_bg),
+            );
+            let _ = cursor;
         }
     }
 }
 
-fn wrap_hint(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    let mut count = 0usize;
-    for ch in text.chars() {
-        cur.push(ch);
-        count += 1;
-        if count >= max_chars && lines.len() + 1 < max_lines {
-            lines.push(cur.clone());
-            cur.clear();
-            count = 0;
-        }
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
 
 // ------------------------------------------------------------------ 编辑器区域
 
@@ -2671,8 +2845,6 @@ fn draw_terminal_menu(painter: &Painter, app: &IdeApp, rect: Rect, appear: f32) 
             TerminalMenuAction::Paste => ("粘贴", "Ctrl+V"),
             TerminalMenuAction::SelectAll => ("全选", ""),
             TerminalMenuAction::ClearSelection => ("清除选择", ""),
-            TerminalMenuAction::ClearTerminal => ("清空终端", "Ctrl+L"),
-            TerminalMenuAction::RestartTerminal => ("重启终端", ""),
         };
         let base_fg = if enabled {
             MENU_FG
@@ -2864,6 +3036,197 @@ fn draw_palette(painter: &Painter, app: &IdeApp, p: &PaletteState, appear: f32) 
         }
     }
 }
+fn draw_explorer_menu(painter: &Painter, app: &IdeApp, rect: Rect) {
+    soft_shadow(painter, rect, 4);
+    fill_r(painter, rect, 4, MENU_BG);
+    stroke_r(painter, rect, 4, MENU_BORDER, 1.0);
+    for (action, r) in app.explorer_menu_items() {
+        let h = hover_t(painter, app, &Hit::ExplorerMenuItem(action));
+        if h > 0.001 {
+            fill_r_t(painter, r, 3, MENU_SELECTION, h);
+        }
+        let enabled = !matches!(
+            action,
+            ExplorerMenuAction::Rename | ExplorerMenuAction::Delete
+        ) || app.explorer.selected.is_some()
+            || app
+                .explorer_menu
+                .as_ref()
+                .and_then(|m| m.target.as_ref())
+                .is_some();
+        let color = if enabled {
+            mix_color(MENU_FG, rgb(0xFF, 0xFF, 0xFF), h)
+        } else {
+            mix_color(MENU_FG, MENU_BG, 0.55)
+        };
+        painter.text(
+            pos(r.x + 10.0, r.y + r.h / 2.0),
+            Align2::LEFT_CENTER,
+            action.title(),
+            font_ui(13.0),
+            col(color),
+        );
+    }
+}
+
+fn draw_modal_button(
+    painter: &Painter,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    hover: f32,
+) {
+    if primary {
+        fill_r(painter, rect, 2, mix_color(BUTTON_BG, BUTTON_HOVER, hover));
+        painter.text(
+            pos(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
+            Align2::CENTER_CENTER,
+            label,
+            font_ui(13.0),
+            col(BUTTON_FG),
+        );
+    } else {
+        fill_r(
+            painter,
+            rect,
+            2,
+            mix_color(BUTTON_SECONDARY_BG, BUTTON_SECONDARY_HOVER, hover),
+        );
+        painter.text(
+            pos(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
+            Align2::CENTER_CENTER,
+            label,
+            font_ui(13.0),
+            col(PALETTE_FG),
+        );
+    }
+}
+
+fn draw_explorer_prompt(painter: &Painter, app: &IdeApp, prompt: &wencode_ide_core::app::ExplorerPrompt) {
+    let mut scrim = painter.clone();
+    scrim.set_opacity(scrim.opacity() * 0.96);
+    fill(
+        &scrim,
+        Rect::new(0.0, 0.0, app.width, app.height),
+        MODAL_SCRIM,
+    );
+    let (panel, input, confirm, cancel) = app.explorer_prompt_rects();
+    soft_shadow(painter, panel, 6);
+    fill_r(painter, panel, 6, PALETTE_BG);
+    stroke_r(painter, panel, 6, MENU_BORDER, 1.0);
+    let (title, hint, placeholder) = match &prompt.kind {
+        ExplorerPromptKind::NewFile { .. } => ("新建文件", "输入文件名", "例如 main.rs"),
+        ExplorerPromptKind::NewFolder { .. } => ("新建文件夹", "输入文件夹名称", "例如 src"),
+        ExplorerPromptKind::Rename { .. } => ("重命名", "输入新名称", "新名称"),
+    };
+    painter.text(
+        pos(panel.x + 18.0, panel.y + 24.0),
+        Align2::LEFT_CENTER,
+        title,
+        font_bold(14.0),
+        col(PALETTE_FG),
+    );
+    painter.text(
+        pos(panel.x + 18.0, panel.y + 44.0),
+        Align2::LEFT_CENTER,
+        hint,
+        font_ui(11.0),
+        col(TEXT_MUTED),
+    );
+    fill_r(painter, input, 2, INPUT_BG);
+    let focus_t = active_t(painter, "explorer-prompt-focus", true, 0.12);
+    stroke_r(
+        painter,
+        input,
+        2,
+        mix_color(INPUT_BORDER, INPUT_FOCUS_BORDER, focus_t),
+        1.0,
+    );
+    let cy = input.y + input.h / 2.0;
+    let clip = painter.with_clip_rect(er(Rect::new(
+        input.x + 4.0,
+        input.y + 2.0,
+        input.w - 8.0,
+        input.h - 4.0,
+    )));
+    if prompt.value.is_empty() {
+        clip.text(
+            pos(input.x + 8.0, cy),
+            Align2::LEFT_CENTER,
+            placeholder,
+            font_ui(13.0),
+            col(INPUT_PLACEHOLDER),
+        );
+    } else {
+        let galley =
+            clip.layout_no_wrap(prompt.value.clone(), font_ui(13.0), col(INPUT_FG));
+        let w = galley.size().x;
+        let gh = galley.size().y;
+        clip.galley(pos(input.x + 8.0, cy - gh / 2.0), galley, col(INPUT_FG));
+        if app.blink_on {
+            fill(
+                &clip,
+                Rect::new(input.x + 9.0 + w, cy - 8.0, 1.5, 16.0),
+                INPUT_FG,
+            );
+        }
+    }
+    let confirm_hover = hover_t(painter, app, &Hit::ExplorerPromptConfirm);
+    draw_modal_button(painter, confirm, "确定", true, confirm_hover);
+    let cancel_hover = hover_t(painter, app, &Hit::ExplorerPromptCancel);
+    draw_modal_button(painter, cancel, "取消", false, cancel_hover);
+}
+
+fn draw_explorer_delete(painter: &Painter, app: &IdeApp) {
+    let mut scrim = painter.clone();
+    scrim.set_opacity(scrim.opacity() * 0.96);
+    fill(
+        &scrim,
+        Rect::new(0.0, 0.0, app.width, app.height),
+        MODAL_SCRIM,
+    );
+    let (panel, confirm, cancel) = app.explorer_delete_rects();
+    soft_shadow(painter, panel, 6);
+    fill_r(painter, panel, 6, PALETTE_BG);
+    stroke_r(painter, panel, 6, MENU_BORDER, 1.0);
+    let name = app
+        .explorer_delete
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "该项目".to_string());
+    painter.text(
+        pos(panel.x + 18.0, panel.y + 26.0),
+        Align2::LEFT_CENTER,
+        "确认删除",
+        font_bold(14.0),
+        col(PALETTE_FG),
+    );
+    painter.text(
+        pos(panel.x + 18.0, panel.y + 56.0),
+        Align2::LEFT_CENTER,
+        format!("确定要删除“{name}”吗？此操作不可撤销。"),
+        font_ui(13.0),
+        col(PALETTE_FG),
+    );
+    let hover_confirm = hover_t(painter, app, &Hit::ExplorerDeleteConfirm);
+    fill_r(
+        painter,
+        confirm,
+        2,
+        mix_color(rgb(0xC4, 0x2B, 0x1C), rgb(0xE8, 0x4A, 0x3A), hover_confirm),
+    );
+    painter.text(
+        pos(confirm.x + confirm.w / 2.0, confirm.y + confirm.h / 2.0),
+        Align2::CENTER_CENTER,
+        "删除",
+        font_ui(13.0),
+        col(rgb(0xFF, 0xFF, 0xFF)),
+    );
+    let hover_cancel = hover_t(painter, app, &Hit::ExplorerDeleteCancel);
+    draw_modal_button(painter, cancel, "取消", false, hover_cancel);
+}
+
 fn draw_confirm(painter: &Painter, app: &IdeApp, confirm: &ConfirmState, appear: f32) {
     if appear <= 0.001 {
         return;

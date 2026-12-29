@@ -1,0 +1,27 @@
+{
+  "name": "sample-tools",
+  "publisher": "wencode",
+  "version": "0.1.0",
+  "displayName": "WenCode 示例工具",
+  "description": "演示命令贡献、按需激活、通知与编辑区插入。",
+  "license": "MIT OR Apache-2.0",
+  "main": "./extension.js",
+  "activationEvents": [
+    "onCommand:wencode.sample.insertTimestamp",
+    "onCommand:wencode.sample.showWelcome"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "wencode.sample.insertTimestamp",
+        "title": "插入当前时间",
+        "category": "WenCode 示例"
+      },
+      {
+        "command": "wencode.sample.showWelcome",
+        "title": "显示欢迎消息",
+        "category": "WenCode 示例"
+      }
+    ]
+  }
+}

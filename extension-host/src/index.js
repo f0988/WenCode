@@ -54,6 +54,7 @@ const { Webview } = require('./webview');
 const { WebviewPanel, parseShowOptions, serializeIconPath } = require('./panel');
 const { WebviewView, createCancellationToken } = require('./view');
 const { WebviewApi, generateWebviewId, validateWebviewId } = require('./api');
+const { ExtensionHost, buildExtensionRoots, parseCli, runCli, PROTOCOL_VERSION } = require('./extension-host');
 
 module.exports = {
   // 传输层
@@ -69,6 +70,12 @@ module.exports = {
   WebviewHostClient,
   // VS Code Webview API
   WebviewApi,
+  // 编译型扩展宿主
+  ExtensionHost,
+  buildExtensionRoots,
+  parseCli,
+  runCli,
+  PROTOCOL_VERSION,
   Webview,
   WebviewPanel,
   WebviewView,
