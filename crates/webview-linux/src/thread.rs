@@ -18,8 +18,7 @@ use webview_core::error::{Result, WebviewError};
 use webview_core::types::WebviewId;
 use webview_core::NewWebview;
 
-use webkit2gtk::prelude::*;
-use webkit2gtk::WebContext;
+use webkit2gtk::{SecurityManagerExt, WebContext, WebContextExt};
 
 use crate::backend::LinuxWebview;
 use crate::view::{self, GtkView};

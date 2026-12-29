@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use gio::prelude::*;
-use glib::prelude::*;
 use gtk::gdk;
 use gtk::prelude::*;
 use javascriptcore::ValueExt as _;
@@ -15,11 +14,11 @@ use parking_lot::Mutex as ParkingMutex;
 use tokio::sync::oneshot;
 use url::Url;
 
-use webkit2gtk::prelude::*;
 use webkit2gtk::{
-    LoadEvent, NavigationPolicyDecision, PolicyDecisionType, URISchemeRequest,
-    UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime,
-    WebContext, WebView, WebViewExtManual,
+    LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, PermissionRequestExt,
+    PolicyDecisionExt, PolicyDecisionType, SettingsExt, URISchemeRequest, URISchemeRequestExt,
+    URIRequestExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt,
+    UserScript, UserScriptInjectionTime, WebContext, WebView, WebViewExt, WebViewExtManual,
 };
 
 use webview_core::backend::{CloseReason, EventSink, ProcessFailure, WebviewEvent};
@@ -28,7 +27,7 @@ use webview_core::dispatch::{Command, Reply};
 use webview_core::error::{Result, WebviewError};
 use webview_core::message::PageMessage;
 use webview_core::resource::ResourceMapper;
-use webview_core::security::{NavigationDecision, PermissionKind, SecurityPolicy};
+use webview_core::security::{NavigationDecision, PermissionKind};
 use webview_core::types::{HtmlPayload, ParentWindow, WebviewId, WebviewOptions};
 use webview_core::{NewWebview, WebviewMessage};
 
@@ -274,7 +273,7 @@ impl GtkView {
         settings.set_javascript_can_access_clipboard(false);
         settings.set_allow_universal_access_from_file_urls(false);
         if let Some(user_agent) = self.config.runtime.user_agent.as_deref() {
-            settings.set_user_agent(user_agent);
+            settings.set_user_agent(Some(user_agent));
         }
     }
 
@@ -285,14 +284,14 @@ impl GtkView {
             self.options.background
         };
         let color = gdk::RGBA::new(
-            rgba.r as f32 / 255.0,
-            rgba.g as f32 / 255.0,
-            rgba.b as f32 / 255.0,
-            rgba.a as f32 / 255.0,
+            rgba.r as f64 / 255.0,
+            rgba.g as f64 / 255.0,
+            rgba.b as f64 / 255.0,
+            rgba.a as f64 / 255.0,
         );
         self.webview.set_background_color(&color);
         if let Some(window) = &self.window {
-            if let Some(screen) = window.screen() {
+            if let Some(screen) = gtk::prelude::GtkWindowExt::screen(window) {
                 if let Some(visual) = gdk::prelude::ScreenExt::rgba_visual(&screen) {
                     window.set_visual(Some(&visual));
                 }
@@ -369,14 +368,20 @@ impl GtkView {
         }
 
         if let Some(window) = &self.window {
-            window.destroy();
+            // SAFETY: 平台线程独占访问该窗口，且此处正在执行 teardown，不会再有其他代码使用它。
+            unsafe {
+                window.destroy();
+            }
         } else {
             if let Some(parent) = self.container.parent() {
                 if let Some(host) = parent.downcast_ref::<gtk::Container>() {
                     host.remove(&self.container);
                 }
             }
-            self.container.destroy();
+            // SAFETY: 平台线程独占访问该容器，且已将其从宿主移除。
+            unsafe {
+                self.container.destroy();
+            }
         }
         true
     }
@@ -505,8 +510,11 @@ pub(crate) fn create_view(
                 return;
             }
             let Some(value) = result.js_value() else { return; };
-            let Some(text) = value.to_str() else { return; };
-            match message_guard.parse(&text) {
+            if !value.is_string() {
+                return;
+            }
+            let text = value.to_str();
+            match message_guard.parse(text.as_str()) {
                 Ok(data) => {
                     let uri = webview.uri().map(|u| u.to_string()).unwrap_or_default();
                     let origin = origin_of(&uri);
@@ -776,8 +784,8 @@ fn reply_from_js_value(value: &javascriptcore::Value) -> Result<Reply> {
     if value.is_undefined() || value.is_null() {
         return Ok(Reply::Done);
     }
-    if let Some(text) = value.to_str() {
-        return Ok(Reply::Text(text.to_string()));
+    if value.is_string() {
+        return Ok(Reply::Text(value.to_str().to_string()));
     }
     if let Some(json) = value.to_json(0) {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&json) {
