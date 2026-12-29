@@ -97,10 +97,15 @@ impl IdeApp {
                 self.sidebar_view = SidebarView::Extensions;
                 self.search.focused = false;
                 self.terminal.focused = false;
+                self.refresh_extensions();
                 // 第一次打开扩展侧边栏时向宿主询问能力，打通 IDE ⇄ 扩展宿主的通路。
                 if !self.host.is_connected() {
-                    effects.push(Effect::HostSend(self.host.frame_capabilites()));
+                    effects.push(Effect::HostSend(self.host.frame_capabilities()));
                 }
+            }
+            CommandId::RefreshExtensions => {
+                self.refresh_extensions();
+                self.toast_info(format!("已刷新扩展（{} 个）", self.extensions.installed.len()));
             }
             CommandId::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;

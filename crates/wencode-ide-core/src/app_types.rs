@@ -328,6 +328,8 @@ pub struct IdeApp {
     pub chord_k: bool,
     /// 扩展宿主桥接状态（JSON-RPC 2.0：请求序号、待回计数、宿主能力摘要）。
     pub host: HostLink,
+    /// 已安装扩展状态（本地目录扫描）。
+    pub extensions: crate::extensions::ExtensionsState,
     /// 集成终端状态。
     pub terminal: TerminalState,
     /// 终端右键上下文菜单（None 表示未打开）。

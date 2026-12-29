@@ -776,6 +776,7 @@ impl IdeApp {
             closed_tabs: Vec::new(),
             chord_k: false,
             host: HostLink::new(),
+            extensions: crate::extensions::ExtensionsState::default(),
             terminal: TerminalState::new(),
             terminal_menu: None,
             base_char_width: 8.0,
@@ -784,6 +785,7 @@ impl IdeApp {
             pending_bg_effects: Vec::new(),
         };
         app.log("WenCode 主界面已启动（原生跨平台 IDE 外壳）".to_string());
+        app.refresh_extensions();
         app.relayout();
         app
     }
@@ -897,6 +899,7 @@ impl IdeApp {
                             self.search.scroll_y = 0.0;
                             self.search.pending = false;
                             self.refresh_rows();
+                            self.refresh_extensions();
                         }
                         Err(err) => {
                             self.toast_error(format!("打开文件夹失败（{}）：{err}", path.display()));

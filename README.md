@@ -46,7 +46,7 @@ WenCode 是一个**实验性的原生 IDE 外壳**：用 Rust 的 egui 立即模
 | 全文搜索 | ◐ | 后台线程执行（请求序号防过期结果），有文件数 / 大小 / 匹配数上限；忽略规则见 `workspace.rs` |
 | 文件编码 | ◐ | 可读写 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE，保存时按原编码写入同目录临时文件并原子重命名；其它编码（如 GBK）以只读方式打开并提示，避免写回损坏原文件 |
 | 扩展侧栏 / 扩展激活 / 命令贡献 | ⬜ | 侧边栏为静态展示层，未读取已安装扩展、未绑定贡献点 |
-| 扩展宿主与 IDE 主程序的调用链 | ◐ | `crates/wencode-ide-core/src/host_link.rs` 接入了 JSON-RPC 2.0 桥接（Content-Length 分帧、请求序号、能力缓存）；`CommandId::FocusExtensions` 会发出 `host/capabilities`；`wencode-ide` 会懒启动 `webview-host`（`WENCODE_WEBVIEW_HOST` / 同目录 / PATH）并通过 stdio Content-Length 帧双向收发。扩展激活、贡献点与状态同步仍未实现 |
+| 扩展宿主与 IDE 主程序的调用链 | ◐ | `crates/wencode-ide-core/src/host_link.rs` 接入了 JSON-RPC 2.0 桥接（Content-Length 分帧、请求序号、能力缓存）；`CommandId::FocusExtensions` 会发出 `host/capabilities`；`wencode-ide` 会懒启动 `webview-host`（`WENCODE_WEBVIEW_HOST` / 同目录 / PATH）、启动后自动握手探测能力、在扩展侧边栏显示连接/能力状态，并在退出时发送 `host/shutdown`；通过 stdio Content-Length 帧双向收发。扩展激活、贡献点与状态同步仍未实现 |
 | 集成终端 | ◐ | `crates/wencode-ide-core/src/terminal.rs` 提供基于 PTY 的终端状态机；`wencode-ide` 负责进程启动、读写与渲染。问题 / 输出 / 调试控制台 / 端口面板仍为占位 |
 | Webview 兼容层（`extension-host` + `webview-*`） | ◐ | 仅覆盖 Webview 相关 API；不含 `commands` / `workspace` / `window` 等核心 API |
 | 扩展安全模型 | ◐ | 有 CSP、`localResourceRoots`、归属校验；无扩展沙箱、权限声明与签名校验 |

@@ -21,6 +21,7 @@ pub mod app;
 pub mod app_find;
 pub mod commands;
 pub mod document;
+pub mod extensions;
 pub mod host_link;
 pub mod layout;
 pub mod syntax;

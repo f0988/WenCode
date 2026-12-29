@@ -14,10 +14,8 @@ impl IdeApp {
                 HostIn::Response { id, result, error } => {
                     if let Some(err) = error {
                         self.log(format!("[扩展宿主] 请求 {id} 失败：{err}"));
-                    } else {
-                        if let Some(text) = result {
-                            self.log(format!("[扩展宿主] 请求 {id} 结果：{text}"));
-                        }
+                    } else if let Some(text) = result {
+                        self.log(format!("[扩展宿主] 请求 {id} 结果：{text}"));
                     }
                 }
                 HostIn::Notification { method, params } => {
@@ -28,6 +26,43 @@ impl IdeApp {
                 }
             }
         }
+    }
+
+    /// 扩展宿主是否已连接（收到过响应）。
+    pub fn host_is_connected(&self) -> bool {
+        self.host.is_connected()
+    }
+
+    /// 扩展宿主能力摘要（收到 `host/capabilities` 响应后可用）。
+    pub fn host_capabilities(&self) -> Option<&str> {
+        self.host.capabilities()
+    }
+
+    /// 尚未得到响应的宿主请求数。
+    pub fn host_pending(&self) -> usize {
+        self.host.pending()
+    }
+
+    /// 构造 `host/capabilities` 请求帧（会登记为待响应请求）。
+    pub fn frame_host_capabilities(&mut self) -> Vec<u8> {
+        self.host.frame_capabilities()
+    }
+
+    /// 构造 `host/shutdown` 请求帧（会登记为待响应请求）。
+    pub fn frame_host_shutdown(&mut self) -> Vec<u8> {
+        self.host.frame_shutdown()
+    }
+
+    /// 刷新已安装扩展列表（用户目录 + 当前工作区目录）。
+    pub fn refresh_extensions(&mut self) {
+        let mut roots = Vec::new();
+        if let Some(dir) = crate::extensions::default_user_extensions_dir() {
+            roots.push(dir);
+        }
+        if let Some(ws) = &self.workspace {
+            roots.push(crate::extensions::workspace_extensions_dir(&ws.root));
+        }
+        self.extensions.scan(roots);
     }
 
     /// 写入渲染层测量的字体度量（等宽字符宽度与行高）。

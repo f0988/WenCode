@@ -222,6 +222,13 @@ impl WenCodeApp {
                 self.host_runtime = Some(rt);
                 self.host_start_failed = false;
                 self.push_toast("扩展宿主已启动".to_string(), ToastKind::Info);
+                // 启动后主动探测能力，打通 IDE ⇄ webview-host 的握手链路。
+                // 若已有待发/待响应请求（例如 FocusExtensions 已排队），则不重复发送。
+                if !self.app.host_is_connected() && self.app.host_pending() == 0 && self.host_outbox.is_empty() {
+                    let frame = self.app.frame_host_capabilities();
+                    self.host_outbox.push(frame);
+                    self.flush_host_outbox(ctx);
+                }
             }
             Err(err) => {
                 self.host_start_failed = true;
@@ -491,6 +498,12 @@ impl WenCodeApp {
                     }
                 }
                 Effect::Exit => {
+                    // 尽力向扩展宿主发送 shutdown，随后关闭窗口。
+                    if self.host_runtime.is_some() {
+                        let frame = self.app.frame_host_shutdown();
+                        self.host_outbox.push(frame);
+                        self.flush_host_outbox(ctx);
+                    }
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }

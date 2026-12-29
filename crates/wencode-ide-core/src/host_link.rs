@@ -39,7 +39,7 @@ pub enum HostIn {
 }
 
 /// 拼接 `host/capabilities` 请求的 JSON 文本。
-pub fn capabilites_json(id: i64) -> String {
+pub fn capabilities_json(id: i64) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{}","params":{{}}}}"#, Method::Capabilities.as_str())
 }
 
@@ -58,7 +58,7 @@ pub struct HostLink {
     decoder: FrameDecoder,
     next_id: i64,
     /// 每当宿主能力回传后被更新为一条摘要串（供状态栏 / 侧边栏展示）。
-    capabilites_summary: Option<String>,
+    capabilities_summary: Option<String>,
     /// 尚未得到响应的请求数。
     pending: usize,
     /// 宿主已就绪（收到任意响应）与否。
@@ -71,15 +71,15 @@ impl HostLink {
         Self {
             decoder: FrameDecoder::new(MAX_FRAME_BYTES),
             next_id: 1,
-            capabilites_summary: None,
+            capabilities_summary: None,
             pending: 0,
             connected: false,
         }
     }
 
     /// 宿主能力摘要（收到 `host/capabilities` 响应之后才非空）。
-    pub fn capabilites(&self) -> Option<&str> {
-        self.capabilites_summary.as_ref().map(|s| s.as_str())
+    pub fn capabilities(&self) -> Option<&str> {
+        self.capabilities_summary.as_ref().map(|s| s.as_str())
     }
 
     /// 连接是否已就绪。
@@ -106,7 +106,7 @@ impl HostLink {
     }
 
     /// 构造 `host/capabilities` 请求帧。
-    pub fn frame_capabilites(&mut self) -> Vec<u8> {
+    pub fn frame_capabilities(&mut self) -> Vec<u8> {
         self.frame_request(Method::Capabilities.as_str(), "{}")
     }
 
@@ -159,14 +159,14 @@ impl HostLink {
         });
         if let Some(text) = &result {
             // 能力回传：取前几条展开展示。
-            self.capabilites_summary = Some(summrize_capabilites(text));
+            self.capabilities_summary = Some(summrize_capabilities(text));
         }
         HostIn::Response { id, result, error }
     }
 }
 
 /// 把 `host/capabilities` 的 JSON 文本压成一行摘要（仅抽取常见的 `key: value` 串）。
-fn summrize_capabilites(text: &str) -> String {
+fn summrize_capabilities(text: &str) -> String {
     let text = text.trim();
     if text.chars().count() <= MAX_CAPABILITY_STRING {
         text.to_string()
@@ -190,7 +190,7 @@ mod tests {
         let mut link = HostLink::new();
         assert!(!link.is_connected());
         assert_eq!(link.next_id(), 1);
-        let frame = link.frame_capabilites();
+        let frame = link.frame_capabilities();
         // 帧头与 JSON 正文都在
         let text = String::from_utf8_lossy(&frame);
         assert!(text.starts_with("Content-Length: "));
@@ -211,7 +211,7 @@ mod tests {
         }
         assert!(link.is_connected());
         assert_eq!(link.pending(), 0);
-        assert!(link.capabilites().is_some());
+        assert!(link.capabilities().is_some());
     }
 
     #[test]

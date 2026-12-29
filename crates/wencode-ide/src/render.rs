@@ -1216,15 +1216,144 @@ fn draw_run_debug(painter: &Painter, _app: &IdeApp, sidebar: Rect) {
 }
 
 fn draw_extensions(painter: &Painter, app: &IdeApp, sidebar: Rect) {
-    let _ = app;
-    let items = [
+    let builtins = [
         ("Rust 语言基础", "内置 · 语法高亮由 syntect 提供", "R", rgb(0xDE, 0xA5, 0x84)),
         ("中文语言包", "内置 · 界面文案与输入法支持", "中", rgb(0x4E, 0xC9, 0xB0)),
         ("Webview 兼容层", "内置 · 与 webview-* 子系统对接", "W", rgb(0x37, 0x94, 0xFF)),
     ];
     let clip = painter.with_clip_rect(er(sidebar));
     let mut y = sidebar.y + SIDEBAR_HEADER_HEIGHT + 10.0;
-    for (name, desc, glyph, color) in items {
+
+    // 宿主连接状态（真实反映 IDE ⇄ webview-host 桥接）。
+    let (status_text, status_color) = if app.host_is_connected() {
+        ("扩展宿主：已连接", rgb(0x3F, 0xB9, 0x50))
+    } else if app.host_pending() > 0 {
+        ("扩展宿主：连接中…", rgb(0xCC, 0xA7, 0x00))
+    } else {
+        ("扩展宿主：未连接（打开扩展视图时自动启动）", TEXT_MUTED)
+    };
+    let status_rect = Rect::new(sidebar.x + 14.0, y, (sidebar.w - 28.0).max(0.0), 20.0);
+    clip.with_clip_rect(er(status_rect)).text(
+        pos(status_rect.x, status_rect.y + 10.0),
+        Align2::LEFT_CENTER,
+        status_text,
+        font_ui(12.0),
+        col(status_color),
+    );
+    y += 24.0;
+    if let Some(cap) = app.host_capabilities() {
+        let cap_rect = Rect::new(sidebar.x + 14.0, y, (sidebar.w - 28.0).max(0.0), 18.0);
+        clip.with_clip_rect(er(cap_rect)).text(
+            pos(cap_rect.x, cap_rect.y + 9.0),
+            Align2::LEFT_CENTER,
+            format!("能力：{cap}"),
+            font_ui(11.0),
+            col(TEXT_MUTED),
+        );
+        y += 22.0;
+    }
+
+    // 已安装扩展（从本地目录扫描）。
+    let sep_y = y + 4.0;
+    clip.line_segment(
+        [pos(sidebar.x + 12.0, sep_y), pos(sidebar.right() - 12.0, sep_y)],
+        Stroke::new(1.0, col(rgb(0x3A, 0x3A, 0x3A))),
+    );
+    y = sep_y + 12.0;
+    let installed_title = format!("已安装扩展（{}）", app.extensions.installed.len());
+    clip.text(
+        pos(sidebar.x + 14.0, y),
+        Align2::LEFT_CENTER,
+        installed_title,
+        font_bold(12.0),
+        col(SIDEBAR_FG),
+    );
+    y += 18.0;
+
+    if app.extensions.installed.is_empty() {
+        let hint = "未发现本地扩展。将扩展放入 ~/.wencode/extensions/<name>/package.json 或 <工作区>/.wencode/extensions/ 后执行“扩展: 刷新已安装扩展”。";
+        let hint_rect = Rect::new(sidebar.x + 14.0, y, (sidebar.w - 28.0).max(0.0), 54.0);
+        // 手工换行显示（简单按宽度截断为两行）
+        let lines = wrap_hint(hint, ((sidebar.w - 28.0) / 6.5).max(8.0) as usize, 3);
+        let mut ly = hint_rect.y + 8.0;
+        for line in lines {
+            clip.with_clip_rect(er(hint_rect)).text(
+                pos(hint_rect.x, ly),
+                Align2::LEFT_CENTER,
+                line,
+                font_ui(11.5),
+                col(TEXT_MUTED),
+            );
+            ly += 16.0;
+        }
+        y += 58.0;
+    } else {
+        for ext in &app.extensions.installed {
+            let icon = Rect::new(sidebar.x + 14.0, y + 8.0, 36.0, 36.0);
+            fill_r(&clip, icon, 2, ICON_TILE_BG);
+            let glyph = ext
+                .manifest
+                .display_name
+                .chars()
+                .next()
+                .unwrap_or('E')
+                .to_string();
+            clip.text(
+                pos(icon.x + icon.w / 2.0, icon.y + icon.h / 2.0),
+                Align2::CENTER_CENTER,
+                glyph,
+                font_bold(15.0),
+                col(rgb(0x4E, 0xC9, 0xB0)),
+            );
+            let text_clip = clip.with_clip_rect(er(Rect::new(
+                icon.right() + 10.0,
+                y + 4.0,
+                (sidebar.right() - 12.0 - (icon.right() + 10.0)).max(0.0),
+                44.0,
+            )));
+            let title = format!("{}  {}", ext.manifest.display_name, ext.manifest.version);
+            let desc = if ext.manifest.description.is_empty() {
+                ext.manifest.id()
+            } else {
+                ext.manifest.description.clone()
+            };
+            text_clip.text(
+                pos(icon.right() + 10.0, y + 14.0),
+                Align2::LEFT_CENTER,
+                title,
+                font_bold(13.0),
+                col(SIDEBAR_FG),
+            );
+            text_clip.text(
+                pos(icon.right() + 10.0, y + 32.0),
+                Align2::LEFT_CENTER,
+                desc,
+                font_ui(12.0),
+                col(TEXT_MUTED),
+            );
+            y += 58.0;
+            if y > sidebar.bottom() - 80.0 {
+                break;
+            }
+        }
+    }
+
+    // 内置组件
+    let sep_y = y + 4.0;
+    clip.line_segment(
+        [pos(sidebar.x + 12.0, sep_y), pos(sidebar.right() - 12.0, sep_y)],
+        Stroke::new(1.0, col(rgb(0x3A, 0x3A, 0x3A))),
+    );
+    y = sep_y + 12.0;
+    clip.text(
+        pos(sidebar.x + 14.0, y),
+        Align2::LEFT_CENTER,
+        "内置组件",
+        font_bold(12.0),
+        col(SIDEBAR_FG),
+    );
+    y += 18.0;
+    for (name, desc, glyph, color) in builtins {
         let icon = Rect::new(sidebar.x + 14.0, y + 8.0, 36.0, 36.0);
         fill_r(&clip, icon, 2, ICON_TILE_BG);
         clip.text(
@@ -1255,7 +1384,32 @@ fn draw_extensions(painter: &Painter, app: &IdeApp, sidebar: Rect) {
             col(TEXT_MUTED),
         );
         y += 58.0;
+        if y > sidebar.bottom() - 20.0 {
+            break;
+        }
     }
+}
+
+fn wrap_hint(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        cur.push(ch);
+        count += 1;
+        if count >= max_chars && lines.len() + 1 < max_lines {
+            lines.push(cur.clone());
+            cur.clear();
+            count = 0;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 // ------------------------------------------------------------------ 编辑器区域
