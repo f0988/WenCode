@@ -37,6 +37,12 @@ pub fn strip_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// 规范化外部传入的路径，使其与文件树中保存的规范路径一致；路径不存在时保留原样。
+fn normalize_target_path(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim(&canonical)
+}
+
 /// 文件树节点。
 #[derive(Clone, Debug)]
 pub struct FileNode {
@@ -122,7 +128,8 @@ impl Workspace {
 
     /// 展开 / 折叠文件夹；首次展开时懒加载子项。返回是否找到并切换。
     pub fn toggle_dir(&mut self, path: &Path) -> bool {
-        toggle_in(&mut self.root_node, path)
+        let path = normalize_target_path(path);
+        toggle_in(&mut self.root_node, &path)
     }
 
     /// 折叠所有文件夹。
@@ -163,7 +170,8 @@ impl Workspace {
 
     /// 展开指定文件夹（不切换状态），用于恢复展开状态。
     pub fn expand_dir(&mut self, path: &Path) -> bool {
-        expand_path(&mut self.root_node, path)
+        let path = normalize_target_path(path);
+        expand_path(&mut self.root_node, &path)
     }
 
     /// 收集工作区内的文件列表（跳过构建产物与隐藏目录），按路径排序。

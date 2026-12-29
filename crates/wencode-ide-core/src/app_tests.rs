@@ -39,6 +39,65 @@ fn click(app: &mut IdeApp, x: f32, y: f32) -> Vec<Effect> {
     effects
 }
 
+/// 在测试中同步处理工作区后台任务，模拟平台层把结果回传给应用。
+fn pump_workspace_effects(app: &mut IdeApp, mut effects: Vec<Effect>) -> Vec<Effect> {
+    let mut rest = Vec::new();
+    loop {
+        let mut next = Vec::new();
+        for effect in effects.drain(..) {
+            match effect {
+                Effect::WorkspaceOpen { path, request_id } => {
+                    let result = crate::workspace::Workspace::open(&path);
+                    next.extend(app.handle(InputEvent::WorkspaceOpened {
+                        request_id,
+                        path,
+                        result,
+                    }));
+                }
+                Effect::WorkspaceSearch {
+                    root,
+                    query,
+                    case_sensitive,
+                    max_matches,
+                    request_id,
+                } => {
+                    let outcome = crate::workspace::search_workspace(
+                        &root,
+                        &query,
+                        case_sensitive,
+                        max_matches,
+                    );
+                    next.extend(app.handle(InputEvent::WorkspaceSearchDone {
+                        request_id,
+                        query,
+                        case_sensitive,
+                        outcome,
+                    }));
+                }
+                Effect::WorkspaceRefresh {
+                    root,
+                    expanded,
+                    request_id,
+                } => {
+                    let result = crate::workspace::Workspace::open(&root).map(|mut ws| {
+                        for path in expanded {
+                            ws.expand_dir(&path);
+                        }
+                        ws
+                    });
+                    next.extend(app.handle(InputEvent::WorkspaceRefreshed { request_id, result }));
+                }
+                other => rest.push(other),
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        effects = next;
+    }
+    rest
+}
+
 #[test]
 fn 标题栏与菜单点击() {
     let mut app = app();
@@ -72,7 +131,8 @@ fn 工作区打开文件编辑保存与关闭确认() {
     std::fs::write(root.join("src").join("main.rs"), "fn main() {}\n").unwrap();
 
     let mut app = app();
-    app.open_folder(root);
+    let effects = app.open_folder(root);
+    pump_workspace_effects(&mut app, effects);
     assert_eq!(app.explorer.rows.len(), 1);
     assert_eq!(app.explorer.rows[0].name, "src");
 
@@ -156,11 +216,13 @@ fn 搜索视图与快速打开() {
     std::fs::write(root.join("b.txt"), "nothing\n").unwrap();
 
     let mut app = app();
-    app.open_folder(root);
+    let effects = app.open_folder(root);
+    pump_workspace_effects(&mut app, effects);
     key(&mut app, Key::Letter('F'), true, true);
     assert_eq!(app.sidebar_view, SidebarView::Search);
     assert!(app.search.focused);
-    app.handle(InputEvent::Text("hello".into()));
+    let effects = app.handle(InputEvent::Text("hello".into()));
+    pump_workspace_effects(&mut app, effects);
     assert_eq!(app.search.groups.len(), 1);
     assert_eq!(app.search.total_matches, 2);
     // 点击第二条匹配跳转到第 2 行
@@ -675,11 +737,13 @@ fn 终端拖选复制与选区清除() {
     assert!(fx.is_empty());
     assert!(app.terminal_menu.is_some());
     assert!(app.terminal_menu_rect().is_some());
-    assert_eq!(app.terminal_menu_items().len(), 4);
+    assert_eq!(app.terminal_menu_items().len(), TERMINAL_MENU_ACTIONS.len());
     assert!(app.terminal_menu_enabled(TerminalMenuAction::Copy));
     assert!(app.terminal_menu_enabled(TerminalMenuAction::Paste));
     assert!(app.terminal_menu_enabled(TerminalMenuAction::SelectAll));
     assert!(app.terminal_menu_enabled(TerminalMenuAction::ClearSelection));
+    assert!(app.terminal_menu_enabled(TerminalMenuAction::ClearTerminal));
+    assert!(app.terminal_menu_enabled(TerminalMenuAction::RestartTerminal));
 
     // 点击菜单“复制”
     let fx = terminal_menu_click(&mut app, TerminalMenuAction::Copy);
